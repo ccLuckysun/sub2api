@@ -40,14 +40,15 @@ func OpenAIWSTurnContext(ctx context.Context, c *gin.Context) context.Context {
 
 // OpenAIWSTurnTracker keeps a client turn alive across upstream account attempts.
 type OpenAIWSTurnTracker struct {
-	mu               sync.Mutex
-	sessionCtx       context.Context
-	turn             int
-	turnCtx          context.Context
-	rec              *monitoring.OpsRecorder
-	owned            bool
-	eligibleRecorded bool
-	responseStatus   int
+	mu                 sync.Mutex
+	sessionCtx         context.Context
+	clientLifecycleCtx context.Context
+	turn               int
+	turnCtx            context.Context
+	rec                *monitoring.OpsRecorder
+	owned              bool
+	eligibleRecorded   bool
+	responseStatus     int
 }
 
 type openAIWSTrackerKey struct{}
@@ -57,6 +58,39 @@ func NewOpenAIWSTurnTracker(ctx context.Context) *OpenAIWSTurnTracker {
 		ctx = context.Background()
 	}
 	return &OpenAIWSTurnTracker{sessionCtx: ctx}
+}
+
+func (t *OpenAIWSTurnTracker) SetClientLifecycleContext(ctx context.Context) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.clientLifecycleCtx = ctx
+}
+
+func (t *OpenAIWSTurnTracker) clientDisconnectedLocked() bool {
+	lifecycleCtx := t.clientLifecycleCtx
+	if lifecycleCtx == nil {
+		lifecycleCtx = t.sessionCtx
+	}
+	if lifecycleCtx == nil || !errors.Is(lifecycleCtx.Err(), context.Canceled) {
+		return false
+	}
+	if errors.Is(context.Cause(lifecycleCtx), ErrOpenAIWSIngressLeaseLost) || errors.Is(context.Cause(t.sessionCtx), ErrOpenAIWSIngressLeaseLost) ||
+		isOpenAIWSSessionPreempted(lifecycleCtx) || isOpenAIWSSessionPreempted(t.sessionCtx) {
+		return false
+	}
+	return true
+}
+
+func (t *OpenAIWSTurnTracker) ClientDisconnected() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.clientDisconnectedLocked()
 }
 
 func WithOpenAIWSTurnTracker(ctx context.Context, tracker *OpenAIWSTurnTracker) context.Context {
@@ -133,6 +167,9 @@ func (t *OpenAIWSTurnTracker) FinalizeTurn(err error, status int) {
 		status = t.responseStatus
 	}
 	if t.owned && t.rec != nil {
+		if !t.rec.ResponseCompleted() && (err != nil || status >= http.StatusInternalServerError || status == 0) && t.clientDisconnectedLocked() {
+			observeForwardOps(func() { t.rec.MarkClientAbort("response") })
+		}
 		finalizeOpenAIWSTurn(t.rec, err, status)
 	}
 	t.turn, t.responseStatus = 0, 0
@@ -317,6 +354,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	standalone := tracker == nil
 	if standalone {
 		tracker = NewOpenAIWSTurnTracker(ctx)
+		if hooks != nil && hooks.ClientLifecycleContext != nil {
+			tracker.SetClientLifecycleContext(hooks.ClientLifecycleContext)
+		}
 		ctx = WithOpenAIWSTurnTracker(ctx, tracker)
 	}
 	firstTurn := tracker.firstTurnNumber()

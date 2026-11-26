@@ -787,6 +787,124 @@ func TestOpenAIWSPassthroughTurnOpsBareErrorRecovery(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSPassthroughMidTurnClientDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cause      error
+		wantStatus int
+		wantResult string
+	}{
+		{"client disconnect", context.Canceled, 499, "client_abort"},
+		{"lease lost", ErrOpenAIWSIngressLeaseLost, http.StatusBadGateway, "upstream_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			metrics, err := monitoring.NewOpsMetrics(reg)
+			require.NoError(t, err)
+			sink := &openAIStreamSampleSink{}
+			ctx := monitoring.WithOpsRecorderDependencies(t.Context(), nil, nil, sink)
+			tracker := NewOpenAIWSTurnTracker(monitoring.WithOpsTurnFactory(ctx, metrics, "/v1/responses"))
+			clientCtx, cancelClient := context.WithCancelCause(ctx)
+			defer cancelClient(nil)
+			tracker.SetClientLifecycleContext(clientCtx)
+			turn := &openAIWSPassthroughTurnOps{tracker: tracker, account: passthroughLifecycleAccount()}
+			turn.begin([]byte(`{"type":"response.create","model":"gpt-4o"}`), "gpt-4o")
+			turn.attempt = turn.stream.rec.StartAttempt(turn.account.Name)
+			turn.stream.handle = turn.stream.rec.BeginResponse(turn.attempt.Sent())
+
+			cancelClient(tc.cause)
+			turn.finishResidual(nil)
+
+			attempts := forwardOpsGather(t, reg)["sub2api_upstream_requests_total"]
+			require.Len(t, attempts, 1)
+			require.Equal(t, tc.wantResult, attempts[0].labels["result"])
+			require.Equal(t, tc.wantStatus, *sink.sample.HTTPStatus)
+			require.Equal(t, tc.wantResult, *sink.sample.Result)
+		})
+	}
+}
+
+func TestOpenAIWSCtxPoolClientDisconnect(t *testing.T) {
+	first := []byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)
+	startProxy := func(t *testing.T, ctx context.Context, dialer openAIWSClientDialer, hooks *OpenAIWSIngressHooks) (*coderws.Conn, wsTurnSampleChannel, <-chan error) {
+		t.Helper()
+		metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+		require.NoError(t, err)
+		samples := make(wsTurnSampleChannel, 3)
+		ctx = monitoring.WithOpsRecorderDependencies(ctx, nil, nil, samples)
+		ctx = monitoring.WithOpsTurnFactory(ctx, metrics, "/v1/responses")
+		cfg := passthroughLifecycleConfig()
+		svc := newPassthroughLifecycleService(cfg, nil)
+		svc.openaiWSPool = newOpenAIWSConnPool(cfg)
+		svc.openaiWSPool.setClientDialerForTest(dialer)
+		t.Cleanup(svc.openaiWSPool.Close)
+		account := passthroughLifecycleAccount()
+		account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+		done := make(chan error, 1)
+		conn := dialInMemoryOpsWebSocket(t, func(conn *coderws.Conn, r *http.Request) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = r.WithContext(ctx)
+			done <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "sk-test", first, hooks)
+		})
+		return conn, samples, done
+	}
+
+	t.Run("acquire turn lease", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		clientCtx, cancelClient := context.WithCancel(ctx)
+		defer cancelClient()
+		dialer := newOpenAIWSFirstDialBlockingCaptureDialer()
+		_, samples, done := startProxy(t, clientCtx, dialer, &OpenAIWSIngressHooks{ClientLifecycleContext: clientCtx})
+		select {
+		case <-dialer.firstStarted:
+			cancelClient()
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		err := <-done
+		require.ErrorContains(t, err, "acquire upstream websocket")
+		require.ErrorIs(t, err, context.Canceled)
+		require.Len(t, samples, 1)
+		turn := <-samples
+		require.Equal(t, 499, *turn.HTTPStatus)
+		require.Equal(t, "client_abort", *turn.Result)
+	})
+
+	t.Run("second turn slot wait", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		clientCtx, cancelClient := context.WithCancel(ctx)
+		defer cancelClient()
+		slotErr := NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire user concurrency slot", context.Canceled)
+		hooks := &OpenAIWSIngressHooks{
+			ClientLifecycleContext: clientCtx,
+			BeforeTurn: func(turn int) error {
+				if turn == 2 {
+					cancelClient()
+					return slotErr
+				}
+				return nil
+			},
+		}
+		upstream := newStagedPassthroughConn()
+		completion := `{"type":"response.completed","response":` + responsesOpsJSON + `}`
+		upstream.Send(completion)
+		conn, samples, done := startProxy(t, ctx, &openAIWSSingleConnDialer{upstream}, hooks)
+		_, message, err := conn.Read(ctx)
+		require.NoError(t, err)
+		require.JSONEq(t, completion, string(message))
+		require.NoError(t, conn.Write(ctx, coderws.MessageText, first))
+		require.ErrorIs(t, <-done, slotErr)
+		require.Len(t, samples, 2)
+		firstTurn, secondTurn := <-samples, <-samples
+		require.Equal(t, http.StatusOK, *firstTurn.HTTPStatus)
+		require.Equal(t, "success", *firstTurn.Result)
+		require.Equal(t, 499, *secondTurn.HTTPStatus)
+		require.Equal(t, "client_abort", *secondTurn.Result)
+	})
+}
+
 func TestOpenAIWSCtxPoolBareErrorRecovery(t *testing.T) {
 	metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
 	require.NoError(t, err)

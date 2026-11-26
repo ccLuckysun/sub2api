@@ -16,20 +16,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFinalizeResponsesWSTurnOnExit(t *testing.T) {
+func TestOpenAIWSTurnTrackerClientDisconnectOnExit(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		clientCause  error
-		controlCause error
-		finalized    bool
-		wantStatus   int
-		wantResult   string
+		name              string
+		clientCause       error
+		controlCause      error
+		finalized         bool
+		responseCompleted bool
+		wantStatus        int
+		wantResult        string
 	}{
 		{name: "client disconnect", clientCause: context.Canceled, wantStatus: 499, wantResult: "client_abort"},
 		{name: "client context lost lease", clientCause: service.ErrOpenAIWSIngressLeaseLost, wantStatus: http.StatusServiceUnavailable, wantResult: "gateway_error"},
 		{name: "control context lost lease", clientCause: context.Canceled, controlCause: service.ErrOpenAIWSIngressLeaseLost, wantStatus: http.StatusServiceUnavailable, wantResult: "gateway_error"},
 		{name: "client connected", wantStatus: http.StatusServiceUnavailable, wantResult: "gateway_error"},
 		{name: "disconnect after completion", clientCause: context.Canceled, finalized: true, wantStatus: http.StatusOK, wantResult: "success"},
+		{name: "disconnect right after response completed before finalize", clientCause: context.Canceled, responseCompleted: true, wantStatus: http.StatusOK, wantResult: "success"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
@@ -42,8 +44,14 @@ func TestFinalizeResponsesWSTurnOnExit(t *testing.T) {
 			ctx, cancelControl := context.WithCancelCause(clientCtx)
 			defer cancelControl(nil)
 			tracker := service.NewOpenAIWSTurnTracker(ctx)
+			tracker.SetClientLifecycleContext(clientCtx)
 			_, rec := tracker.EnsureTurn(nil, 1, "gpt-4o", 10)
 			require.NotNil(t, rec)
+			exitStatus := http.StatusServiceUnavailable
+			if tc.responseCompleted {
+				rec.MarkResponseComplete()
+				exitStatus = http.StatusOK
+			}
 			if tc.finalized {
 				tracker.FinalizeTurn(nil, http.StatusOK)
 				_, active := tracker.ActiveRecorder()
@@ -56,7 +64,7 @@ func TestFinalizeResponsesWSTurnOnExit(t *testing.T) {
 				cancelClient(tc.clientCause)
 			}
 
-			finalizeResponsesWSTurnOnExit(clientCtx, ctx, tracker, nil, http.StatusServiceUnavailable)
+			tracker.FinalizeTurn(nil, exitStatus)
 			require.Len(t, samples, 1)
 			sample := <-samples
 			require.Equal(t, tc.wantStatus, *sample.HTTPStatus)

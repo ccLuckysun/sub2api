@@ -2508,20 +2508,6 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	return wrapReleaseOnDone(ctx, accountReleaseFunc), openAISlotAcquireOK
 }
 
-func finalizeResponsesWSTurnOnExit(clientLifecycleCtx, ctx context.Context, tracker *service.OpenAIWSTurnTracker, err error, status int) {
-	if tracker == nil {
-		return
-	}
-	if clientLifecycleCtx != nil && clientLifecycleCtx.Err() != nil &&
-		!errors.Is(context.Cause(clientLifecycleCtx), service.ErrOpenAIWSIngressLeaseLost) &&
-		!errors.Is(context.Cause(ctx), service.ErrOpenAIWSIngressLeaseLost) {
-		if _, rec := tracker.ActiveRecorder(); rec != nil {
-			rec.MarkClientAbort("response")
-		}
-	}
-	tracker.FinalizeTurn(err, status)
-}
-
 // ResponsesWebSocket handles OpenAI Responses API WebSocket ingress endpoint
 // GET /openai/v1/responses (Upgrade: websocket)
 func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
@@ -2681,12 +2667,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	tracker := service.NewOpenAIWSTurnTracker(ctx)
+	tracker.SetClientLifecycleContext(clientLifecycleCtx)
 	ctx = service.WithOpenAIWSTurnTracker(ctx, tracker)
 	c.Request = c.Request.WithContext(ctx)
 	tracker.EnsureTurn(c, 1, reqModel, len(firstMessage))
 	var wsExitErr error
 	wsExitStatus := http.StatusServiceUnavailable
-	defer func() { finalizeResponsesWSTurnOnExit(clientLifecycleCtx, ctx, tracker, wsExitErr, wsExitStatus) }()
+	defer func() { tracker.FinalizeTurn(wsExitErr, wsExitStatus) }()
 	closeRejectedTurn := func(status int, code coderws.StatusCode, reason string) {
 		wsExitErr, wsExitStatus = nil, status
 		closeOpenAIClientWS(wsConn, code, reason)

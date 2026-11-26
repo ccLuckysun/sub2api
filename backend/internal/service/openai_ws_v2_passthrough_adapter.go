@@ -115,6 +115,9 @@ func (t *openAIWSPassthroughTurnOps) finishBareError() {
 
 func (t *openAIWSPassthroughTurnOps) finishLocked(err error) {
 	rec := t.stream.rec
+	if rec != nil && !rec.ResponseCompleted() && (err != nil || t.status >= http.StatusInternalServerError || t.status == 0) && t.tracker.ClientDisconnected() {
+		observeForwardOps(func() { rec.MarkClientAbort("response") })
+	}
 	if t.attempt != nil {
 		observeForwardOps(func() {
 			t.attempt.BodyDoneFor(t.stream.handle, err)
@@ -862,6 +865,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	tracker := OpenAIWSTurnTrackerFromContext(ctx)
 	if tracker == nil {
 		tracker = NewOpenAIWSTurnTracker(ctx)
+		if hooks != nil && hooks.ClientLifecycleContext != nil {
+			tracker.SetClientLifecycleContext(hooks.ClientLifecycleContext)
+		}
 		defer func() { tracker.FinalizeTurn(returnErr, 0) }()
 	}
 	turns := &openAIWSPassthroughTurnOps{tracker: tracker, turn: tracker.firstTurnNumber() - 1, client: c, account: account}
@@ -1473,7 +1479,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 			},
 			BeforeRelayCancel: func(exit openaiwsv2.RelayExit) {
-				if observeWire && ((exit.Stage == "read_client" && exit.Graceful) || exit.Stage == "write_client") {
+				if observeWire && ((exit.Stage == "read_client" && exit.Graceful) || exit.Stage == "write_client") &&
+					!errors.Is(context.Cause(ctx), ErrOpenAIWSIngressLeaseLost) && !isOpenAIWSSessionPreempted(ctx) {
 					turnLifecycle.mu.Lock()
 					turns.mu.Lock()
 					observeForwardOps(func() { turns.stream.rec.MarkClientAbort("response") })
