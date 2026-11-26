@@ -79,6 +79,9 @@ func (t *openAIWSPassthroughTurnOps) received(message []byte) {
 		}
 		if event == "response.failed" || event == "error" {
 			t.status = openAIWSRejectedFieldRetryHTTPStatus(message)
+		} else if event == "response.completed" || event == "response.done" {
+			t.status = http.StatusOK
+			t.deliveredError = false
 		}
 	})
 }

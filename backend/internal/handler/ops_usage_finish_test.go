@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,56 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFinalizeResponsesWSTurnOnExit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		clientCause  error
+		controlCause error
+		finalized    bool
+		wantStatus   int
+		wantResult   string
+	}{
+		{name: "client disconnect", clientCause: context.Canceled, wantStatus: 499, wantResult: "client_abort"},
+		{name: "client context lost lease", clientCause: service.ErrOpenAIWSIngressLeaseLost, wantStatus: http.StatusServiceUnavailable, wantResult: "gateway_error"},
+		{name: "control context lost lease", clientCause: context.Canceled, controlCause: service.ErrOpenAIWSIngressLeaseLost, wantStatus: http.StatusServiceUnavailable, wantResult: "gateway_error"},
+		{name: "client connected", wantStatus: http.StatusServiceUnavailable, wantResult: "gateway_error"},
+		{name: "disconnect after completion", clientCause: context.Canceled, finalized: true, wantStatus: http.StatusOK, wantResult: "success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+			require.NoError(t, err)
+			samples := make(metaSampleSink, 2)
+			session := monitoring.WithOpsRecorderDependencies(context.Background(), nil, nil, samples)
+			session = monitoring.WithOpsTurnFactory(session, metrics, "/v1/responses")
+			clientCtx, cancelClient := context.WithCancelCause(session)
+			defer cancelClient(nil)
+			ctx, cancelControl := context.WithCancelCause(clientCtx)
+			defer cancelControl(nil)
+			tracker := service.NewOpenAIWSTurnTracker(ctx)
+			_, rec := tracker.EnsureTurn(nil, 1, "gpt-4o", 10)
+			require.NotNil(t, rec)
+			if tc.finalized {
+				tracker.FinalizeTurn(nil, http.StatusOK)
+				_, active := tracker.ActiveRecorder()
+				require.Nil(t, active)
+			}
+			if tc.controlCause != nil {
+				cancelControl(tc.controlCause)
+			}
+			if tc.clientCause != nil {
+				cancelClient(tc.clientCause)
+			}
+
+			finalizeResponsesWSTurnOnExit(clientCtx, ctx, tracker, nil, http.StatusServiceUnavailable)
+			require.Len(t, samples, 1)
+			sample := <-samples
+			require.Equal(t, tc.wantStatus, *sample.HTTPStatus)
+			require.Equal(t, tc.wantResult, *sample.Result)
+			require.Equal(t, tc.wantResult == "client_abort", rec.ClientAborted())
+		})
+	}
+}
 
 func opsRequestFixture(t *testing.T) (context.Context, *monitoring.OpsRecorder, *monitoring.OpsMetrics) {
 	t.Helper()

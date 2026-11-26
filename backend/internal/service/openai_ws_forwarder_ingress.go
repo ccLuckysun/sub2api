@@ -213,7 +213,7 @@ func finalizeOpenAIWSTurn(rec *monitoring.OpsRecorder, err error, status int) {
 		status = openAIWSTurnStatus(err, status)
 		if rec.ClientAborted() {
 			status = 499
-		} else if err == nil && (status < 400 || rec.ResponseCompleted()) {
+		} else {
 			rec.MarkBytesComplete("resp_downstream")
 		}
 		rec.Finalize(monitoring.FinalizeInput{Status: status})
@@ -1356,6 +1356,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					}
 				})
 				markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
+			}
+			if eventType == "response.completed" || eventType == "response.done" {
+				observeForwardOps(func() {
+					if rec != nil {
+						ops.status = http.StatusOK
+						ops.code = ""
+					}
+				})
 			}
 			if eventType == "error" {
 				s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)

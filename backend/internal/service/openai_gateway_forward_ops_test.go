@@ -717,6 +717,119 @@ type wsTurnSampleChannel chan monitoring.OpsSample
 
 func (s wsTurnSampleChannel) Submit(sample monitoring.OpsSample) bool { s <- sample; return true }
 
+func TestOpenAIWSTurnDownstreamBytesCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		err          error
+		abort        bool
+		wantStatus   int
+		wantResult   string
+		wantBytes    string
+		wantCoverage float64
+	}{
+		{name: "forbidden", status: http.StatusForbidden, wantStatus: http.StatusForbidden, wantResult: "rejected", wantBytes: "complete", wantCoverage: 1},
+		{name: "admission busy", err: NewOpenAIWSTurnAdmissionError(http.StatusTooManyRequests, coderws.StatusTryAgainLater, "busy", nil), wantStatus: http.StatusTooManyRequests, wantResult: "rejected", wantBytes: "complete", wantCoverage: 1},
+		{name: "client abort", status: http.StatusOK, abort: true, wantStatus: 499, wantResult: "client_abort", wantBytes: "partial", wantCoverage: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+			require.NoError(t, err)
+			coverage := monitoring.NewOpsCoverage(metrics.Coverage, nil)
+			sink := &openAIStreamSampleSink{}
+			ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, coverage, sink)
+			tracker := NewOpenAIWSTurnTracker(monitoring.WithOpsTurnFactory(ctx, metrics, "/v1/responses"))
+			_, rec := tracker.EnsureTurn(nil, 1, "gpt-4o", 10)
+			require.NotNil(t, rec)
+			if tc.abort {
+				rec.AddBytes("resp_downstream", 5, "partial")
+				rec.MarkClientAbort("response")
+			}
+			tracker.FinalizeTurn(tc.err, tc.status)
+			coverage.Flush()
+			require.Equal(t, tc.wantStatus, *sink.sample.HTTPStatus)
+			require.Equal(t, tc.wantResult, *sink.sample.Result)
+			require.Equal(t, tc.wantBytes, *sink.sample.BytesRespDownstreamStatus)
+			require.Equal(t, tc.wantCoverage, testutil.ToFloat64(metrics.Coverage.WithLabelValues("bytes")))
+		})
+	}
+}
+
+const wsOpsRecoverableError = `{"type":"error","status":400,"error":{"code":"invalid_event","message":"Invalid event"}}`
+
+func TestOpenAIWSPassthroughTurnOpsBareErrorRecovery(t *testing.T) {
+	for _, event := range []string{"response.completed", "response.done"} {
+		t.Run(event, func(t *testing.T) {
+			metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+			require.NoError(t, err)
+			sink := &openAIStreamSampleSink{}
+			ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, nil, sink)
+			turn := &openAIWSPassthroughTurnOps{
+				tracker: NewOpenAIWSTurnTracker(monitoring.WithOpsTurnFactory(ctx, metrics, "/v1/responses")),
+				account: passthroughLifecycleAccount(),
+			}
+			turn.begin([]byte(`{"type":"response.create","model":"gpt-4o"}`), "gpt-4o")
+			turn.attempt = turn.stream.rec.StartAttempt(turn.account.Name)
+			turn.stream.handle = turn.stream.rec.BeginResponse(turn.attempt.Sent())
+			turn.received([]byte(wsOpsRecoverableError))
+			turn.delivered([]byte(wsOpsRecoverableError), nil)
+			require.Equal(t, http.StatusBadRequest, turn.status)
+			require.True(t, turn.deliveredError)
+
+			completion := []byte(`{"type":"` + event + `","response":` + responsesOpsJSON + `}`)
+			turn.received(completion)
+			require.False(t, turn.deliveredError)
+			turn.delivered(completion, nil)
+			require.Equal(t, http.StatusOK, *sink.sample.HTTPStatus)
+			require.Equal(t, "success", *sink.sample.Result)
+			require.Nil(t, sink.sample.UpstreamErrorCode)
+		})
+	}
+}
+
+func TestOpenAIWSCtxPoolBareErrorRecovery(t *testing.T) {
+	metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+	require.NoError(t, err)
+	sink := &openAIStreamSampleSink{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = monitoring.WithOpsRecorderDependencies(ctx, nil, nil, sink)
+	ctx = monitoring.WithOpsTurnFactory(ctx, metrics, "/v1/responses")
+	account := passthroughLifecycleAccount()
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	svc.openaiWSPool = newOpenAIWSConnPool(cfg)
+	svc.openaiWSPool.setClientDialerForTest(&openAIWSSingleConnDialer{upstream})
+	t.Cleanup(svc.openaiWSPool.Close)
+	completion := `{"type":"response.completed","response":` + responsesOpsJSON + `}`
+	upstream.Send(wsOpsRecoverableError)
+	upstream.Send(completion)
+	done := make(chan error, 1)
+	conn := dialInMemoryOpsWebSocket(t, func(conn *coderws.Conn, r *http.Request) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = r.WithContext(ctx)
+		first := []byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)
+		done <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "sk-test", first, nil)
+	})
+	for _, want := range []string{wsOpsRecoverableError, completion} {
+		_, message, err := conn.Read(ctx)
+		require.NoError(t, err)
+		require.JSONEq(t, want, string(message))
+	}
+	require.NoError(t, conn.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Equal(t, http.StatusOK, *sink.sample.HTTPStatus)
+	require.Equal(t, "success", *sink.sample.Result)
+	require.Nil(t, sink.sample.UpstreamErrorCode)
+}
+
 func TestOpenAIWSIngressTurnRecorderOwnership(t *testing.T) {
 	for _, mode := range []string{OpenAIWSIngressModePassthrough, OpenAIWSIngressModeCtxPool, OpenAIWSIngressModeHTTPBridge} {
 		t.Run(mode, func(t *testing.T) {
