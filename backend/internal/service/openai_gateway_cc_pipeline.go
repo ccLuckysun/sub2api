@@ -313,6 +313,23 @@ func (s *OpenAIGatewayService) scanCCStream(
 	startTime time.Time,
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
+	streamOps := newOpenAIStreamOps(nil, c)
+	st := s.scanCCStreamWithOps(c, resp, logPrefix, requestID, startTime, emit, &streamOps)
+	if st.SawDone && st.Err == nil {
+		streamOps.complete(streamOps.rec.ClientAborted())
+	}
+	return st
+}
+
+func (s *OpenAIGatewayService) scanCCStreamWithOps(
+	c *gin.Context,
+	resp *http.Response,
+	logPrefix string,
+	requestID string,
+	startTime time.Time,
+	emit func(*apicompat.ChatCompletionsChunk),
+	streamOps *openAIStreamOps,
+) ccStreamScanState {
 	var st ccStreamScanState
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
@@ -349,6 +366,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 			continue
 		}
+		streamOps.content(payload, "")
 		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
 			ms := int(time.Since(startTime).Milliseconds())
 			st.FirstTokenMs = &ms

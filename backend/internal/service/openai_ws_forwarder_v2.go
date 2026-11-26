@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -34,7 +36,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	attempt int,
 	lastFailureReason string,
 	agentTaskRecoveryTried *bool,
-) (*OpenAIForwardResult, error) {
+) (result *OpenAIForwardResult, forwardErr error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
 	}
@@ -202,6 +204,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	acquireCtx, acquireCancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
 	defer acquireCancel()
 
+	var ops *openAIResponsesOps
+	observeForwardOps(func() {
+		ops, _ = ctx.Value(openAIResponsesOpsKey{}).(*openAIResponsesOps)
+		if ops != nil {
+			ops.stage = "connect"
+		}
+	})
 	lease, err := s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
 		Account: account,
 		WSURL:   wsURL,
@@ -328,6 +337,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 
+	observeForwardOps(func() {
+		if ops != nil {
+			ops.stage = "body"
+		}
+	})
 	if err := s.performOpenAIWSGeneratePrewarm(
 		ctx,
 		lease,
@@ -342,7 +356,33 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		return nil, err
 	}
 
-	if err := lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout()); err != nil {
+	streamOps := newOpenAIStreamOps(ctx, c)
+	var wsAttempt *monitoring.OpsAttempt
+	var handle *monitoring.OpsResponse
+	observeForwardOps(func() {
+		wsAttempt = monitoring.AttemptFromContext(ctx)
+		handle = streamOps.rec.BeginResponse(wsAttempt.Sent())
+		streamOps.handle = handle
+		if ops != nil {
+			ops.handle = handle
+		}
+	})
+	written, writeErr := lease.WriteJSONWithContextTimeoutCounted(ctx, payload, s.openAIWSWriteTimeout())
+	observeForwardOps(func() {
+		if streamOps.rec != nil {
+			status := "complete"
+			if writeErr != nil {
+				status = "partial"
+			}
+			streamOps.rec.AddBytes("req_upstream", written, status)
+			if writeErr == nil && lease.IsPrewarmed() {
+				// The main send settles the request bytes accumulated during prewarm.
+				streamOps.rec.MarkBytesComplete("req_upstream")
+			}
+		}
+	})
+	if err := writeErr; err != nil {
+		observeForwardOps(func() { wsAttempt.BodyDoneFor(handle, err) })
 		lease.MarkBroken()
 		logOpenAIWSModeInfo(
 			"write_request_fail account_id=%d conn_id=%s cause=%s payload_bytes=%d",
@@ -385,6 +425,32 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	lastEventType := ""
 	upstreamTerminalEvent := ""
 	clientDisconnected := false
+	var upstreamReadErr error
+	bodySettled := false
+	defer observeForwardOps(func() {
+		if streamOps.rec == nil {
+			return
+		}
+		if bodySettled {
+			// The non-streaming JSON write happens after the terminal WS frame.
+			if openAIResponsesOpsClientWriteFailed(c) {
+				streamOps.complete(true)
+			}
+			return
+		}
+		err := upstreamReadErr
+		if err == nil && clientDisconnected {
+			err = context.Canceled
+		}
+		if err == nil {
+			err = forwardErr
+		}
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		streamOps.rec.AddBytes("resp_upstream", 0, "partial")
+		wsAttempt.BodyDoneFor(handle, err)
+	})
 	clientDisconnectDrainStartedAt := time.Time{}
 	readTimeout := s.openAIWSReadTimeout()
 	upstreamReadCtx := ctx
@@ -392,11 +458,17 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	clientRequestCanceled := func() bool {
 		return ctx != nil && errors.Is(ctx.Err(), context.Canceled)
 	}
-	markClientDisconnected := func(cause string) {
+	markClientDisconnected := func(cause string, err error) {
 		if clientDisconnected {
 			return
 		}
 		clientDisconnected = true
+		observeForwardOps(func() {
+			streamOps.rec.MarkClientAbort("response")
+			if streamOps.rec != nil && err != nil {
+				streamOps.rec.RecordErrorDetails(err.Error(), 0, "")
+			}
+		})
 		clientDisconnectDrainStartedAt = time.Now()
 		if !upstreamReadDetached {
 			upstreamReadCtx = context.WithoutCancel(ctx)
@@ -413,7 +485,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	markClientRequestCanceled := func() {
 		if clientRequestCanceled() {
-			markClientDisconnected("request_context_canceled")
+			markClientDisconnected("request_context_canceled", ctx.Err())
 		}
 	}
 	resultWithUsage := func() *OpenAIForwardResult {
@@ -487,7 +559,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			flushStreamWriter(forceFlush)
 			return
 		}
-		markClientDisconnected("downstream_write_error")
+		markClientDisconnected("downstream_write_error", wErr)
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI WS Mode] client disconnected, continue draining upstream: account=%d", account.ID)
 	}
 	flushBufferedStreamEvents := func(reason string) {
@@ -517,6 +589,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	// Keep per-read timeouts unchanged for connected clients. Once a client
 	// disconnects, use the same timeout as a bounded total drain budget.
 	var pendingJSONDocuments [][]byte
+	firstFrame := true
 
 readLoop:
 	for {
@@ -540,6 +613,17 @@ readLoop:
 				}
 			}
 			message, readErr = lease.ReadMessageWithContextTimeout(upstreamReadCtx, currentReadTimeout)
+			observeForwardOps(func() {
+				if len(message) > 0 {
+					streamOps.rec.AddBytes("resp_upstream", int64(len(message)), "partial")
+					if firstFrame && readErr == nil {
+						firstFrame = false
+						wsAttempt.NoteHeadersFor(handle, http.StatusOK)
+						wsAttempt.UseResponseFor(handle)
+						wsAttempt.NoteFirstByteFor(handle)
+					}
+				}
+			})
 			if readErr == nil {
 				if documents, repaired := splitOpenAIConcatenatedJSONDocuments(message); repaired {
 					logOpenAIWSModeInfo(
@@ -575,6 +659,8 @@ readLoop:
 			return nil, errors.New("upstream websocket returned malformed Responses event JSON after downstream output")
 		}
 		if readErr != nil {
+			upstreamReadErr = readErr
+			observeForwardOps(func() { streamOps.rec.MarkResponseReadErrorFor(handle) })
 			lease.MarkBroken()
 			closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
 			logOpenAIWSModeInfo(
@@ -632,6 +718,9 @@ readLoop:
 		if isTerminalEvent {
 			terminalEventCount++
 		}
+		if reqStream && !clientDisconnected {
+			streamOps.contentBytes(message, eventType)
+		}
 		if firstTokenMs == nil && isTokenEvent {
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
@@ -673,6 +762,17 @@ readLoop:
 		if eventType == "error" {
 			s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), message)
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
+			observeForwardOps(func() {
+				if ops != nil {
+					ops.code = strings.TrimSpace(errCodeRaw)
+					if ops.code == "" {
+						ops.code = strings.TrimSpace(errTypeRaw)
+					}
+					// Status in the upstream frame, when present, is evidence.
+					// The fallback HTTP response status is chosen locally.
+					ops.status = int(gjson.GetBytes(message, "status").Int())
+				}
+			})
 			s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
 			errMsg := strings.TrimSpace(errMsgRaw)
 			if errMsg == "" {
@@ -773,6 +873,13 @@ readLoop:
 			if !clientDisconnected {
 				markOpenAIWSClientVisibleFailure(c, eventType, message)
 			}
+			observeForwardOps(func() {
+				if !clientDisconnected && !streamOps.canceled() && upstreamReadErr == nil {
+					streamOps.complete(clientDisconnected)
+					wsAttempt.BodyDoneFor(handle, nil)
+					bodySettled = true
+				}
+			})
 			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), message)
 			// A terminal event must be the final JSON document in its WS message.
 			// Ignore any tail for the completed client turn, but never reuse the
@@ -850,7 +957,7 @@ readLoop:
 		clientDisconnected,
 	)
 
-	result := resultWithUsage()
+	result = resultWithUsage()
 	result.ImageCount = imageCounter.Count()
 	result.ImageOutputSizes = imageCounter.Sizes()
 	return result, nil

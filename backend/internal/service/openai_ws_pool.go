@@ -202,6 +202,14 @@ func (l *openAIWSConnLease) WriteJSON(value any, timeout time.Duration) error {
 	return conn.writeJSONWithTimeout(context.Background(), value, timeout)
 }
 
+func (l *openAIWSConnLease) WriteJSONWithContextTimeoutCounted(ctx context.Context, value any, timeout time.Duration) (int64, error) {
+	conn, err := l.activeConn()
+	if err != nil {
+		return 0, err
+	}
+	return conn.writeJSONWithTimeoutCounted(ctx, value, timeout)
+}
+
 func (l *openAIWSConnLease) WriteJSONWithContextTimeout(ctx context.Context, value any, timeout time.Duration) error {
 	conn, err := l.activeConn()
 	if err != nil {
@@ -569,12 +577,17 @@ func (c *openAIWSConn) closeWith(force bool) {
 }
 
 func (c *openAIWSConn) writeJSONWithTimeout(parent context.Context, value any, timeout time.Duration) error {
+	_, err := c.writeJSONWithTimeoutCounted(parent, value, timeout)
+	return err
+}
+
+func (c *openAIWSConn) writeJSONWithTimeoutCounted(parent context.Context, value any, timeout time.Duration) (int64, error) {
 	if c == nil {
-		return errOpenAIWSConnClosed
+		return 0, errOpenAIWSConnClosed
 	}
 	select {
 	case <-c.closedCh:
-		return errOpenAIWSConnClosed
+		return 0, errOpenAIWSConnClosed
 	default:
 	}
 
@@ -583,31 +596,50 @@ func (c *openAIWSConn) writeJSONWithTimeout(parent context.Context, value any, t
 		writeCtx = context.Background()
 	}
 	if timeout <= 0 {
-		return c.writeJSON(value, writeCtx)
+		return c.writeJSONCounted(value, writeCtx)
 	}
 	var cancel context.CancelFunc
 	writeCtx, cancel = context.WithTimeout(writeCtx, timeout)
 	defer cancel()
-	return c.writeJSON(value, writeCtx)
+	return c.writeJSONCounted(value, writeCtx)
 }
 
 func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
+	_, err := c.writeJSONCounted(value, writeCtx)
+	return err
+}
+
+func (c *openAIWSConn) writeJSONCounted(value any, writeCtx context.Context) (int64, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.ws == nil {
-		return errOpenAIWSConnClosed
+		return 0, errOpenAIWSConnClosed
 	}
 	if writeCtx == nil {
 		writeCtx = context.Background()
 	}
-	if err := c.ws.WriteJSON(writeCtx, value); err != nil {
-		return err
+	var n int64
+	if counter, ok := c.ws.(openAIWSJSONByteCounter); ok {
+		written, err := counter.WriteJSONCounted(writeCtx, value)
+		if err != nil {
+			return written, err
+		}
+		n = written
+	} else {
+		if err := c.ws.WriteJSON(writeCtx, value); err != nil {
+			return 0, err
+		}
+		data, err := encodeOpenAIWSJSON(value)
+		if err != nil {
+			return 0, err
+		}
+		n = int64(len(data))
 	}
 	if !c.responseCreateSent {
 		c.recordInitialWebSearch(value)
 	}
 	c.touch()
-	return nil
+	return n, nil
 }
 
 func (c *openAIWSConn) readMessageWithTimeout(timeout time.Duration) ([]byte, error) {

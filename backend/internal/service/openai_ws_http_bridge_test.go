@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -1163,7 +1165,15 @@ func TestProxyOpenAIWSHTTPBridgeTurnBareErrorFollowedByCompletedUsesCompleted(t 
 		`data: {"type":"response.completed","response":{"id":"resp_recovered","status":"completed","output":[],"usage":{"input_tokens":8,"output_tokens":4}}}`,
 		``,
 	}, "\n")
-	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}}
+	reg := prometheus.NewRegistry()
+	metrics, err := monitoring.NewOpsMetrics(reg)
+	require.NoError(t, err)
+	sink := &openAIStreamSampleSink{}
+	ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, nil, sink)
+	ctx = monitoring.WithOpsTurnFactory(ctx, metrics, "/v1/responses")
+	upstream := &forwardOpsUpstream{responses: func(int) *http.Response {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+	}}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 	account := &Account{ID: 113, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
 	recorder := httptest.NewRecorder()
@@ -1172,7 +1182,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnBareErrorFollowedByCompletedUsesCompleted(t 
 	payload := []byte(`{"type":"response.create","model":"gpt-5","input":"hi"}`)
 	var writes [][]byte
 
-	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", payload, len(payload), "gpt-5", "", "", "", "", 2, func(message []byte) error {
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "gpt-5", "", "", "", "", 2, func(message []byte) error {
 		writes = append(writes, append([]byte(nil), message...))
 		return nil
 	})
@@ -1185,6 +1195,12 @@ func TestProxyOpenAIWSHTTPBridgeTurnBareErrorFollowedByCompletedUsesCompleted(t 
 	require.Len(t, writes, 2)
 	require.Equal(t, "response.created", gjson.GetBytes(writes[0], "type").String())
 	require.Equal(t, "response.completed", gjson.GetBytes(writes[1], "type").String())
+	require.Equal(t, "success", *sink.sample.Result)
+	all := forwardOpsGather(t, reg)
+	requests := all["sub2api_upstream_requests_total"]
+	require.Len(t, requests, 1)
+	require.Equal(t, "success", requests[0].labels["result"])
+	require.Equal(t, 1.0, requests[0].counter)
 }
 
 func TestProxyOpenAIWSHTTPBridgeTurnStagesMetadataAndRelaysKeepaliveBeforeCapacityFailover(t *testing.T) {

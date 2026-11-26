@@ -84,7 +84,7 @@ func TestOpsBodySettlement(t *testing.T) {
 				status = 401
 			}
 			h.r.Finalize(FinalizeInput{Status: status})
-			w := expectedRecorder{result: "success", outcome: "first_success", phases: [6]int64{tc.bodyAt, 0, 40 - tc.bodyAt, 0, 0, 0}, total: 40, headers: -1, bytes: [5]int64{tc.wantN, 0, 0, 0, 0}, bodyN: tc.wantN, coverage: CoverageSample{Request: true, User: true}}
+			w := expectedRecorder{result: "success", outcome: "first_success", phases: [6]int64{tc.bodyAt, 0, 40 - tc.bodyAt, 0, 0, 0}, total: 40, headers: -1, bytes: [5]int64{tc.wantN, 0, 0, 0, 0}, bodyN: tc.wantN, coverage: CoverageSample{Request: true, User: true, BodyBytes: tc.status != "partial"}}
 			if tc.status == "partial" {
 				w.result = "gateway_error"
 				w.reason = "unknown"
@@ -185,7 +185,7 @@ func TestOpsBodyFinishBarrierBeforeLateRead(t *testing.T) {
 	require.EqualValues(t, 1, all["sub2api_request_body_bytes"][0].count)
 	require.Zero(t, all["sub2api_request_body_bytes"][0].sum, "late read cannot reopen the Finish barrier")
 	require.Equal(t, 0.0, counters(all["sub2api_transfer_bytes_total"]))
-	phase := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"phase": "body_read"})
+	phase := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"endpoint_class": "responses", "phase": "body_read"})
 	require.InDelta(t, .01, phase.sum, 1e-9)
 }
 

@@ -7,6 +7,7 @@ assertion, including exact request-ID correlation; internal-* is never a substit
 import argparse
 import base64
 from datetime import datetime,timezone
+import inspect
 import json
 import math
 import os
@@ -211,6 +212,7 @@ COMMIT;
                     sample=samples[0]
                     for key,value in ids.items():require(sample.get(key)==value,'sample '+key+' does not match seeded identity')
                     require(sample.get('model')==MODEL and sample.get('platform')=='anthropic' and sample.get('endpoint')=='/v1/messages','sample routing/model metadata differs from request')
+                    require(sample.get('endpoint_class')=='responses','expected responses endpoint class for /v1/messages')
                     require(sample.get('account_name')=='smoke_account' and sample.get('api_key_name')=='v2smoke_key','sample display metadata missing/wrong')
                     require(sample.get('bytes_resp_downstream')==len(raw),'sample downstream bytes differ from actual response')
                     require(sample.get('result')=='success' and sample.get('http_status')==200,'sample did not record success/200')
@@ -225,23 +227,29 @@ COMMIT;
                     while time.monotonic()<deadline:
                         code,_,raw_metrics=http(metrics_url);require(code==200,'metrics endpoint unavailable')
                         text=raw_metrics.decode()
-                        coverage=metric_samples(text,'sub2api_metric_coverage_ratio',{'kind':'request'})
-                        if any(value>0 for value in coverage):break
+                        coverage={kind:metric_samples(text,'sub2api_metric_coverage_ratio',{'kind':kind})
+                                  for kind in ('request','bytes','body_bytes')}
+                        if all(len(values)==1 and values[0]>=0.95 for values in coverage.values()):break
                         time.sleep(1)
                     (evidence/'metrics.txt').write_text(text)
+                    for kind,values in coverage.items():
+                        require(len(values)==1 and values[0]>=0.95,f'M9 {kind} coverage must be >= 0.95, got {values}')
+                    endpoint={'endpoint_class':'responses'}
                     for phase in ['body_read','gateway','wait','upstream','response','finish','headers_end']:
-                        require(any(value>0 for value in metric_samples(text,'sub2api_request_phase_seconds_count',{'phase':phase})),'missing/nonpositive phase observation: '+phase)
+                        labels=dict(endpoint,phase=phase)
+                        require(any(value>0 for value in metric_samples(text,'sub2api_request_phase_seconds_count',labels)),'missing/nonpositive phase observation: '+phase)
+                        require(metric_samples(text,'sub2api_request_phase_max_seconds',labels),'missing rolling phase max: '+phase)
+                    require(metric_samples(text,'sub2api_request_body_max_bytes',endpoint)==[len(body)],'rolling responses body max differs from request length')
                     require(metric_samples(text,'sub2api_gateway_requests_total',{'result':'success','failure_reason':''})==[1.0],'expected exactly one successful gateway request metric')
-                    require(metric_samples(text,'sub2api_gateway_request_duration_seconds_count',{})==[1.0],'expected gateway total duration histogram sample')
+                    require(metric_samples(text,'sub2api_gateway_request_duration_seconds_count',endpoint)==[1.0],'expected responses gateway total duration histogram sample')
                     require(metric_samples(text,'sub2api_app_redis_up',{})==[1.0],'expected sub2api_app_redis_up == 1')
                     require(any(value>=1.0 for value in metric_samples(text,'sub2api_app_accounts_active',{})),'expected sub2api_app_accounts_active >= 1')
                     require(metric_samples(text,'sub2api_ops_eligible_requests_total',{})==[1.0],'expected exactly one completed Ops-eligible request')
                     require(metric_samples(text,'sub2api_upstream_requests_total',{'account':'smoke_account','result':'success','failure_reason':''})==[1.0],'specific account/result attempt metric missing or wrong')
-                    require(metric_samples(text,'sub2api_upstream_ttft_seconds_count',{'account':'smoke_account'})==[1.0],'account TTFT observation missing')
-                    require(any(value>0 for value in metric_samples(text,'sub2api_metric_coverage_ratio',{'kind':'request'})),'M9 request coverage must be >0')
+                    require(metric_samples(text,'sub2api_upstream_ttft_seconds_count',dict(endpoint,account='smoke_account'))==[1.0],'responses account TTFT observation missing')
                     require(metric_samples(text,'sub2api_model_requests_total',{'model_class':'claude','result':'success'})==[1.0],'original model class metric missing/wrong')
-                    report['metric_evidence']=[line for line in text.splitlines() if line.startswith(('sub2api_request_phase_seconds_count{','sub2api_gateway_requests_total{','sub2api_gateway_request_duration_seconds_count','sub2api_app_','sub2api_upstream_requests_total{','sub2api_upstream_ttft_seconds_count{','sub2api_model_requests_total{','sub2api_metric_coverage_ratio{'))]
-                    report['checks']['metrics_concrete_labels']='PASS';report['checks']['m9_request_positive']='PASS'
+                    report['metric_evidence']=[line for line in text.splitlines() if line.startswith(('sub2api_request_phase_seconds_count{','sub2api_request_phase_max_seconds{','sub2api_request_body_max_bytes{','sub2api_gateway_requests_total{','sub2api_gateway_request_duration_seconds_count','sub2api_app_','sub2api_upstream_requests_total{','sub2api_upstream_ttft_seconds_count{','sub2api_model_requests_total{','sub2api_metric_coverage_ratio{'))]
+                    report['checks']['metrics_concrete_labels']='PASS';report['checks']['m9_coverage_threshold']='PASS'
                     mock_requests=json.loads(http(mock+'/requests')[2]);report['mock_requests']=mock_requests
                     require(len(mock_requests)==1,'expected exactly one mock upstream call')
                     require(mock_requests[0]['body'].get('model')==MODEL,'upstream model differs from fixture')
@@ -251,11 +259,13 @@ COMMIT;
                     # Recheck after metrics/coverage polling, catching delayed duplicates.
                     count=len([s for s in redis_samples() if s.get('request_id')==request_id])
                     require(count==1,'Redis sample count changed after settling: '+str(count))
-                    if extension is not None:extension.verify(http,sql,report,evidence,api_key)
+                    if extension is not None:
+                        kwargs={'redis_samples':redis_samples} if 'redis_samples' in inspect.signature(extension.verify).parameters else {}
+                        extension.verify(http,sql,report,evidence,api_key,**kwargs)
                     report['status']='PASS'
-                    print('CHECKS PASS: HTTP/mock/usage; concrete phase/account/result labels; exact Redis sample=1; M9 request>0',flush=True)
+                    print('CHECKS PASS: HTTP/mock/usage; endpoint labels and rolling maxima; exact Redis sample=1; M9 request/bytes/body_bytes >= 0.95',flush=True)
                     print('SAMPLE:',json.dumps(sample,ensure_ascii=False,default=str),flush=True)
-                    print('M9_REQUEST:',metric_samples(text,'sub2api_metric_coverage_ratio',{'kind':'request'}),flush=True)
+                    print('M9_COVERAGE:',coverage,flush=True)
             except Exception as error:
                 failure=sanitize(str(error));report['error']=failure
                 print('FAIL:',failure,flush=True)

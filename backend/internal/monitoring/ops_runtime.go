@@ -16,6 +16,7 @@ const opsAppStatePollInterval = 15 * time.Second
 // return nil.
 type OpsRuntime struct {
 	Metrics          *OpsMetrics
+	WindowMax        *OpsWindowMax
 	Coverage         *OpsCoverage
 	SampleSink       OpsSampleSink
 	Accounts         *AccountLabels // Immutable startup snapshot; nil accepts no accounts.
@@ -33,8 +34,9 @@ func NewOpsRuntime(metrics *OpsMetrics) *OpsRuntime {
 		return nil
 	}
 	return &OpsRuntime{
-		Metrics:  metrics,
-		Coverage: NewOpsCoverage(metrics.Coverage, nil),
+		Metrics:   metrics,
+		WindowMax: NewOpsWindowMax(metrics, nil),
+		Coverage:  NewOpsCoverage(metrics.Coverage, nil),
 		ticker: func() (<-chan time.Time, func()) {
 			t := time.NewTicker(time.Minute)
 			return t.C, t.Stop
@@ -75,6 +77,7 @@ func (r *OpsRuntime) Start() {
 				return
 			case <-ticks:
 				safeCoverageFlush(r.Coverage.Flush)
+				safeCoverageFlush(r.WindowMax.Flush)
 			}
 		}
 	}()
@@ -138,7 +141,7 @@ func (r *OpsRuntime) Stop() {
 func safeCoverageFlush(flush func()) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.Error("ops coverage flush failed", "panic", recovered)
+			slog.Error("ops minute flush failed", "panic", recovered)
 		}
 	}()
 	flush()

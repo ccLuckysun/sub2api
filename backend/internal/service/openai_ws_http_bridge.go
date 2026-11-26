@@ -422,7 +422,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	account *Account,
 	token string,
 	payload []byte,
-	payloadBytes int,
+	inboundBytes int,
 	originalModel string,
 	imageBillingModel string,
 	imageSizeTier string,
@@ -430,7 +430,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	grokCacheIdentity string,
 	turn int,
 	writeClientMessage func([]byte) error,
-) (*OpenAIForwardResult, error) {
+) (result *OpenAIForwardResult, forwardErr error) {
 	if s == nil {
 		return nil, errors.New("service is nil")
 	}
@@ -442,6 +442,30 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 	if writeClientMessage == nil {
 		return nil, errors.New("client websocket writer is nil")
+	}
+	payloadBytes := len(payload)
+	status := 0
+	tracker := OpenAIWSTurnTrackerFromContext(ctx)
+	if tracker == nil {
+		tracker = NewOpenAIWSTurnTracker(ctx)
+		tracker.EnsureTurn(c, turn, originalModel, inboundBytes)
+		defer func() { tracker.FinalizeTurn(forwardErr, status) }()
+	}
+	ctx = tracker.ActiveContext(ctx)
+	_, turnRec := tracker.ActiveRecorder()
+	if turnRec != nil {
+		defer func() { tracker.setResponseStatus(status) }()
+		if c != nil && c.Request != nil {
+			original := c.Request
+			c.Request = original.WithContext(ctx)
+			defer func() { c.Request = original }()
+		}
+		write := writeClientMessage
+		writeClientMessage = func(message []byte) error {
+			err := write(message)
+			observeWSDownstreamWrite(turnRec, len(message), err)
+			return err
+		}
 	}
 	responseModelObserver := &upstreamResponseModelObserver{}
 
@@ -572,6 +596,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		c.Set("openai_ws_http_bridge", true)
 	}
 
+	ops := newOpenAIResponsesOps(ctx, c, account)
+	defer func() {
+		if turnRec != nil && forwardErr == nil && status >= 400 {
+			ops.fail(nil, "body", status, ops.code, false)
+		} else {
+			ops.finish(result, forwardErr)
+		}
+	}()
+	streamOps := newOpenAIStreamOps(ctx, c)
 	turnStart := time.Now()
 	rejectedFieldRetryState := newOpenAIResponsesRejectedFieldRetryState(body)
 	var resp *http.Response
@@ -580,8 +613,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		observeForwardOps(func() { upstreamReq = ops.prepare(upstreamReq) })
+		status = 0
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		if err != nil {
+			observeForwardOps(func() { ops.failure(err, "transport", 0, "") })
 			if turn == 1 {
 				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
 			}
@@ -592,7 +628,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			}
 			return nil, fmt.Errorf("upstream http bridge request failed: %s", safeErr)
 		}
+		status = resp.StatusCode
+		observeForwardOps(func() { ops.response(resp) })
 		if resp.StatusCode < 400 {
+			observeForwardOps(func() { consumeOpenAIBridgeResponse(ops) })
 			break
 		}
 
@@ -621,6 +660,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			continue
 		}
 
+		observeForwardOps(func() {
+			consumeOpenAIBridgeResponse(ops)
+			ops.code = openAIResponsesOpsCode(respBody)
+		})
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 		if upstreamMsg == "" {
 			upstreamMsg = http.StatusText(resp.StatusCode)
@@ -644,6 +687,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		return nil, fmt.Errorf("upstream http bridge error: status=%d message=%s", resp.StatusCode, upstreamMsg)
 	}
+	maxLineSize := defaultMaxLineSize
+	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
+		maxLineSize = s.cfg.Gateway.MaxLineSize
+	}
+	if hasResponsesClientToolMapping(clientToolMapping) {
+		resp.Body = newResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize, s.cfg)
+	}
 	defer func() { _ = resp.Body.Close() }()
 	stopCancelBody := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
 	defer stopCancelBody()
@@ -656,6 +706,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	reqStream := openAIWSPayloadBoolFromRaw(body, "stream", true)
+	streamingTurn := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 	eventCount := 0
 	tokenEventCount := 0
 	terminalEventCount := 0
@@ -719,13 +770,6 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return result
 	}
 
-	maxLineSize := defaultMaxLineSize
-	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
-		maxLineSize = s.cfg.Gateway.MaxLineSize
-	}
-	if hasResponsesClientToolMapping(clientToolMapping) {
-		resp.Body = newResponsesClientToolStreamBody(resp.Body, clientToolMapping, maxLineSize, s.cfg)
-	}
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
@@ -755,6 +799,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			if err := writeClientMessage(message); err != nil {
 				if isOpenAIWSClientDisconnectError(err) {
 					clientDisconnected = true
+					observeForwardOps(func() { streamOps.rec.MarkClientAbort("response") })
 					return nil
 				}
 				return fmt.Errorf("write synthesized websocket response.failed: %w", err)
@@ -803,6 +848,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			}
 			lastEventType = eventType
 		}
+		if streamingTurn && !clientDisconnected {
+			streamOps.contentBytes(upstreamMessage, eventType)
+		}
 		if isOpenAIWSTokenEvent(eventType) {
 			tokenEventCount++
 			if firstTokenMs == nil {
@@ -837,6 +885,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			// successful terminal. Do not replace that terminal with a synthetic
 			// failure or retain side effects from the superseded error.
 			bareErrorPending = false
+			observeForwardOps(func() { status = http.StatusOK; ops.status = http.StatusOK; ops.code = "" })
 			bareErrorPayload = nil
 			bareErrorMessage = ""
 		}
@@ -860,6 +909,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					)
 				}
 			}
+			if turnRec != nil {
+				status = statusCode
+				ops.status = statusCode
+				observeForwardOps(func() { ops.code = openAIResponsesOpsCode(upstreamMessage) })
+			}
 			requestScopedCapacity := isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
 			if account.Platform == PlatformGrok && eventType == "error" {
 				// SSE error events do not carry an HTTP status. The local status
@@ -876,6 +930,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			// A disconnected client needs this attempt drained for usage, not replayed,
 			// even when only non-semantic heartbeats were delivered.
 			if !clientDisconnected && !wroteDownstream && shouldFailover && (turn == 1 || statusCode == http.StatusTooManyRequests) {
+				if eventType == "response.failed" && scanner.Err() == nil {
+					streamOps.complete(false)
+				}
+				observeForwardOps(func() { ops.code = openAIResponsesOpsCode(upstreamMessage) })
 				if account.Platform == PlatformGrok {
 					return nil, newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
 				}
@@ -946,6 +1004,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					if err := writeClientMessage(message); err != nil {
 						if isOpenAIWSClientDisconnectError(err) {
 							clientDisconnected = true
+							observeForwardOps(func() { streamOps.rec.MarkClientAbort("response") })
 							closeStatus, closeReason := summarizeOpenAIWSReadCloseError(err)
 							logOpenAIWSModeInfo(
 								"ingress_ws_http_bridge_client_disconnected_drain account_id=%d turn=%d close_status=%s close_reason=%s",
@@ -972,6 +1031,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
 		}
 
+		if isOpenAIWSTerminalEvent(eventType) && !bareErrorPending && scanner.Err() == nil {
+			streamOps.complete(clientDisconnected)
+		}
 		if upstreamEventErr != nil {
 			return resultWithUsage(), upstreamEventErr
 		}

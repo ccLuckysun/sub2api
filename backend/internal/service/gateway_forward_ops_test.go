@@ -127,6 +127,21 @@ func forwardOpsGather(t *testing.T, reg *prometheus.Registry) map[string][]forwa
 	}
 	return all
 }
+
+func requireForwardContentTiming(t *testing.T, all map[string][]forwardOpsMetric, endpoint string) {
+	t.Helper()
+	firstByte := all["sub2api_upstream_ttft_seconds"]
+	content := all["sub2api_first_content_token_seconds"]
+	total := all["sub2api_gateway_request_duration_seconds"]
+	for _, series := range [][]forwardOpsMetric{firstByte, content, total} {
+		require.Len(t, series, 1)
+		require.EqualValues(t, 1, series[0].count)
+		require.Equal(t, endpoint, series[0].labels["endpoint_class"])
+	}
+	require.LessOrEqual(t, firstByte[0].sum, content[0].sum)
+	require.LessOrEqual(t, content[0].sum, total[0].sum)
+}
+
 func forwardOpsCounter(all map[string][]forwardOpsMetric, name string) float64 {
 	sum := 0.0
 	for _, m := range all[name] {
@@ -279,6 +294,9 @@ func TestGatewayForwardOpsScenarioMatrix(t *testing.T) {
 				require.NoError(t, err)
 				forwardBefore := time.Now()
 				result, forwardErr := cfgService.Forward(ctx, c, account, parsed)
+				if forwardErr == nil && result != nil {
+					rec.MarkFinish() // Handler usage-submission barrier.
+				}
 				forwardAfter := time.Now()
 				if tc.semanticError || tc.ordinarySSEError {
 					var semanticFailure *UpstreamFailoverError
@@ -344,12 +362,14 @@ func TestGatewayForwardOpsScenarioMatrix(t *testing.T) {
 				require.Equal(t, float64(len(input)), all["sub2api_request_body_bytes"][0].sum)
 				ttftCount := uint64(0)
 				for _, metric := range all["sub2api_upstream_ttft_seconds"] {
+					require.Equal(t, "responses", metric.labels["endpoint_class"])
 					ttftCount += metric.count
 				}
 				require.EqualValues(t, tc.ttft, ttftCount)
 				total := 0.0
 				exclusive := 0
 				for _, phase := range all["sub2api_request_phase_seconds"] {
+					require.Equal(t, "responses", phase.labels["endpoint_class"])
 					if phase.labels["phase"] == "headers_end" {
 						continue
 					}
@@ -359,6 +379,11 @@ func TestGatewayForwardOpsScenarioMatrix(t *testing.T) {
 					total += phase.sum
 				}
 				require.Equal(t, 6, exclusive)
+				if tc.name == "200_SSE" {
+					requireForwardContentTiming(t, all, "responses")
+				} else if !tc.stream {
+					require.Empty(t, all["sub2api_first_content_token_seconds"])
+				}
 				require.GreaterOrEqual(t, total, forwardBefore.Sub(entryAfter).Seconds()-.001)
 				require.LessOrEqual(t, total, forwardAfter.Sub(entryBefore).Seconds()+.001, "six exclusive phases close within observed entry/terminal bounds")
 				t.Logf("%s physical=%d M4=1 M5=1 M6=%s M10=%s/%s M11=%d bytes=%d/%d PASS", tc.name, tc.physical, outcome, tc.result, tc.reason, ttftCount, reqBytes, consumedResponseBytes)

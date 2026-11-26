@@ -140,7 +140,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	}
 
 	if clientStream {
-		return s.streamChatCompletionsAsResponses(c, resp, originalModel, customTools, functionTools, toolSearch, namespaceTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
+		return s.streamChatCompletionsAsResponses(ctx, c, resp, originalModel, customTools, functionTools, toolSearch, namespaceTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
 	return s.bufferChatCompletionsAsResponses(c, resp, originalModel, customTools, functionTools, toolSearch, namespaceTools, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 }
@@ -190,6 +190,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 }
 
 func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
+	ctx context.Context,
 	c *gin.Context,
 	resp *http.Response,
 	originalModel string,
@@ -212,6 +213,11 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	state.ToolSearchDeclared = toolSearch
 	state.NamespaceTools = namespaceTools
 	clientDisconnected := false
+	streamOps := newOpenAIStreamOps(ctx, c)
+	markDisconnected := func() {
+		clientDisconnected = true
+		streamOps.complete(true)
+	}
 
 	writeEvents := func(events []apicompat.ResponsesStreamEvent) {
 		if clientDisconnected || len(events) == 0 {
@@ -228,7 +234,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 				continue
 			}
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
-				clientDisconnected = true
+				markDisconnected()
 				logger.L().Debug("openai responses chat fallback: client disconnected, continuing to drain upstream for billing",
 					zap.Error(err),
 					zap.String("request_id", requestID),
@@ -239,14 +245,15 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		c.Writer.Flush()
 	}
 
-	scan := s.scanCCStream(c, resp, "openai responses chat fallback", requestID, startTime, func(chunk *apicompat.ChatCompletionsChunk) {
+	scan := s.scanCCStreamWithOps(c, resp, "openai responses chat fallback", requestID, startTime, func(chunk *apicompat.ChatCompletionsChunk) {
 		events := apicompat.ChatCompletionsChunkToResponsesEvents(chunk, state)
 		s.cacheReasoningItemsFromEvents(events)
 		writeEvents(events)
-	})
+	}, &streamOps)
 
 	if scan.Err != nil {
 		return &OpenAIForwardResult{
+			ClientDisconnect:              clientDisconnected,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         scan.Usage,
@@ -265,6 +272,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 	if err := state.ValidateToolCallArguments(); err != nil {
 		return &OpenAIForwardResult{
+			ClientDisconnect:              clientDisconnected,
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			Usage:                         scan.Usage,
@@ -288,17 +296,20 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	if !clientDisconnected {
 		writeStreamHeaders()
 		if _, err := fmt.Fprint(c.Writer, "data: [DONE]\n\n"); err != nil {
-			clientDisconnected = true
+			markDisconnected()
 		}
 		if !clientDisconnected {
 			c.Writer.Flush()
 		}
 	}
-	if !scan.SawDone {
+	if scan.SawDone {
+		streamOps.complete(clientDisconnected)
+	} else {
 		logCCStreamMissingDoneSentinel("openai responses chat fallback", requestID)
 	}
 
 	return &OpenAIForwardResult{
+		ClientDisconnect:              clientDisconnected,
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         scan.Usage,

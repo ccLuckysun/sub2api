@@ -324,6 +324,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	var usage OpenAIUsage
+	streamOps := newOpenAIStreamOps(nil, c)
 	var firstTokenMs *int
 	clientDisconnected := false
 	clientOutputStarted := false
@@ -384,6 +385,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
+				}
+				if !clientDisconnected {
+					streamOps.content(payload, "")
 				}
 				if firstTokenMs == nil && !usageOnlyChunk {
 					elapsed := int(time.Since(startTime).Milliseconds())

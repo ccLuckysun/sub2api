@@ -25,7 +25,7 @@ func opsRequestFixture(t *testing.T) (context.Context, *monitoring.OpsRecorder, 
 func opsPhaseValue(t *testing.T, m *monitoring.OpsMetrics, phase string) (uint64, float64) {
 	t.Helper()
 	metric := &dto.Metric{}
-	require.NoError(t, m.RequestPhase.WithLabelValues(phase).(prometheus.Metric).Write(metric))
+	require.NoError(t, m.RequestPhase.WithLabelValues(phase, "responses").(prometheus.Metric).Write(metric))
 	return metric.Histogram.GetSampleCount(), metric.Histogram.GetSampleSum()
 }
 

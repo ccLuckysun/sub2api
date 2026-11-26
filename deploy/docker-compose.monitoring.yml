@@ -61,6 +61,7 @@ services:
       - ./monitoring/prometheus/rules/slo.yml:/etc/prometheus/rules/slo.yml:ro
       - ./monitoring/prometheus/rules/chain.yml:/etc/prometheus/rules/chain.yml:ro
       - ./monitoring/prometheus/rules/infra.yml:/etc/prometheus/rules/infra.yml:ro
+      - ./monitoring/prometheus/rules/ttft.yml:/etc/prometheus/rules/ttft.yml:ro
       # snapshots 必须与活跃块位于同一卷：Prometheus 通过 hard link 创建块
       # 快照，另挂独立 snapshots 卷会在已有持久块时失败（EXDEV）。
       - prometheus_data:/prometheus

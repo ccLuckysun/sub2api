@@ -29,10 +29,10 @@ MAIN_UIDS = [
 ]
 ADMIN_REALTIME_URL = '${admin_url}/admin/ops#realtime-requests'
 EXPECTED = {
-    'overview': dict(file='01-overview.json', uid='sub2api-v2-overview', count=14,
-                     refresh='30s', time_from='now-15m', variables=['admin_url']),
-    'nodes-chain': dict(file='02-nodes-chain.json', uid='sub2api-v2-nodes-chain', count=13,
-                        refresh='30s', time_from='now-15m', variables=['admin_url']),
+    'overview': dict(file='01-overview.json', uid='sub2api-v2-overview', count=15,
+                     refresh='30s', time_from='now-15m', variables=['admin_url', 'endpoint']),
+    'nodes-chain': dict(file='02-nodes-chain.json', uid='sub2api-v2-nodes-chain', count=16,
+                        refresh='30s', time_from='now-15m', variables=['admin_url', 'endpoint']),
     'host': dict(file='03-host.json', uid='sub2api-v2-host', count=23,
                  refresh='30s', time_from='now-1h', variables=['admin_url']),
 }
@@ -41,7 +41,15 @@ EXPECTED = {
 def promql(expr):
     return (expr.replace('$__range', '15m')
             .replace('$__rate_interval', '5m')
-            .replace('$__interval', '1m'))
+            .replace('$__interval', '1m')
+            .replace('$endpoint', '.*'))
+
+
+def named_fields(panel):
+    return {
+        override['matcher']['options']: {p['id']: p['value'] for p in override['properties']}
+        for override in panel['fieldConfig']['overrides'] if override['matcher']['id'] == 'byName'
+    }
 
 
 specs = ns['DASHBOARDS']
@@ -77,6 +85,14 @@ for spec in specs:
     assert '"rawSql"' not in raw
     assert '"type": "postgres"' not in raw
     assert [v['name'] for v in data['templating']['list']] == expected['variables']
+    if 'endpoint' in expected['variables']:
+        endpoint = data['templating']['list'][1]
+        classes = ['responses', 'chat', 'embeddings', 'images', 'other']
+        assert endpoint['type'] == 'custom' and endpoint['query'].split(',') == classes
+        assert endpoint['multi'] and endpoint['includeAll'] and endpoint['allValue'] == '.*'
+        assert endpoint['current'] == {'selected': True, 'text': ['All'], 'value': ['$__all']}
+        assert [o['value'] for o in endpoint['options']] == ['$__all', *classes]
+        assert [o['value'] for o in endpoint['options'] if o['selected']] == ['$__all']
     assert data['links'] == [], (data['uid'], data['links'])
 
     by_pid = {}
@@ -93,6 +109,8 @@ for spec in specs:
             'ov_qps': '无流量', 'ov_p95_total': '无流量', 'ov_ttft': '无流量',
             'ov_in': '无流量', 'ov_out': '无流量', 'ov_amp': '无流量',
             'ov_fail': '无失败', 'ov_cov': '未采集', 'ov_coverage': '未采集',
+            'ov_ttft_split': '无流量', 'nc_phase_max': '无流量', 'nc_body_p95': '无流量',
+            'nc_body_max': '无流量', 'nc_tail_over_300s': '无流量',
             'nc_switch': '无流量', 'nc_aborts': '无中断',
             'nc_ws_active': '未采集', 'nc_ws_events': '无流量',
         }.get(pid)
@@ -114,6 +132,10 @@ for spec in specs:
             expected_expr = (ns['with_no_data'](query['expr'])
                              if query.get('fallback') else query['expr'])
             assert target['expr'] == expected_expr, (data['uid'], pid)
+            assert not re.search(r'_bucket\b|\ble\b', expected_expr), (pid, expected_expr)
+            if 'histogram_' in expected_expr or 'max_over_time(sub2api_request_' in expected_expr:
+                assert 'endpoint_class=~"$endpoint"' in expected_expr, (pid, expected_expr)
+                assert '[$__range]' in expected_expr, (pid, expected_expr)
             assert target['range'] is False and target['instant'] is True
             assert target.get('legendFormat') == query.get('legend', '')
             prom_exprs.append(target['expr'])
@@ -138,9 +160,19 @@ for spec in specs:
 
 # 01 overview assertions
 ov = by_dash['overview']
-assert 'sub2api_gateway_request_duration_seconds_bucket' in ov['ov_p95_total']['targets'][0]['expr']
-assert 'sub2api_request_phase_seconds_sum{phase!="headers_end"}' in ov['ov_share']['targets'][0]['expr']
-assert 'sub2api_request_phase_seconds_count{phase!="headers_end"}' in ov['ov_share']['targets'][0]['expr']
+assert 'histogram_quantile(0.95, sum(rate(sub2api_gateway_request_duration_seconds{' in ov['ov_p95_total']['targets'][0]['expr']
+assert 'sub2api_request_phase_seconds{phase="headers_end",' in ov['ov_ttft']['targets'][0]['expr']
+split = ov['ov_ttft_split']
+assert split['type'] == 'bargauge' and len(split['targets']) == 3
+first_byte, first_token, response = split['targets']
+assert first_byte['expr'] == ov['ov_ttft']['targets'][0]['expr']
+assert 'histogram_quantile(0.95, sum(rate(sub2api_first_content_token_seconds{' in first_token['expr']
+assert 'sub2api_request_phase_seconds{phase="response",' in response['expr']
+for target in split['targets']:
+    field = named_fields(split)[target['legendFormat']]
+    assert field['displayName'] == target['legendFormat'] and field['color']['mode'] == 'fixed'
+for function in ('histogram_sum', 'histogram_count'):
+    assert function + '(increase(sub2api_request_phase_seconds{phase!="headers_end",' in ov['ov_share']['targets'][0]['expr']
 assert ov['ov_share']['type'] == 'bargauge'
 for pid in ['ov_p95_total', 'ov_ttft', 'ov_in', 'ov_out', 'ov_amp']:
     expr = ov[pid]['targets'][0]['expr']
@@ -153,6 +185,8 @@ for pid in ['ov_cov', 'ov_coverage']:
                m.get('options', {}).get('-1') == {'text': '无样本', 'color': 'gray'}
                for m in mappings), (pid, mappings)
 assert len(ov['ov_acct']['targets']) == 3
+assert 'sum by (account)(rate(sub2api_upstream_ttft_seconds{' in ov['ov_acct']['targets'][2]['expr']
+assert named_fields(ov['ov_coverage'])['body_bytes']['displayName'] == 'body_bytes（请求体完整）'
 assert ov['ov_acct']['transformations'][0] == {
     'id': 'joinByField', 'options': {'byField': 'account', 'mode': 'outer'}}
 assert len(ov['ov_abort_retry']['targets']) == 2
@@ -183,21 +217,42 @@ nc = by_dash['nodes-chain']
 assert 'sub2api_app_accounts_active' in nc['nc_online']['targets'][0]['expr']
 assert 'sub2api_app_accounts_concurrency_capacity' in nc['nc_capacity']['targets'][0]['expr']
 assert len(nc['nc_accounts']['targets']) == 4
+assert nc['nc_accounts']['targets'][3]['expr'] == ov['ov_acct']['targets'][2]['expr']
 assert nc['nc_accounts']['transformations'][0] == {
     'id': 'joinByField', 'options': {'byField': 'account', 'mode': 'outer'}}
 assert len(nc['nc_models']['targets']) == 2
 assert nc['nc_models']['transformations'][0] == {
     'id': 'joinByField', 'options': {'byField': 'model_class', 'mode': 'outer'}}
-assert 'sub2api_request_phase_seconds_bucket{phase!="headers_end"}' in nc['nc_phase_p95']['targets'][0]['expr']
+assert 'sum by (phase)(rate(sub2api_request_phase_seconds{phase!="headers_end",' in nc['nc_phase_p95']['targets'][0]['expr']
 assert '仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）' in nc['nc_phase_p95']['description']
 assert '`response`（响应传输）段在流式模型请求下主要反映模型持续生成输出的时间，而非单纯网络带宽慢' in nc['nc_phase_p95']['description']
 assert 'sub2api_transfer_bytes_total' in nc['nc_transfer']['targets'][0]['expr']
-assert 'sub2api_request_body_bytes_bucket' in nc['nc_body_p95']['targets'][0]['expr']
+assert 'max by (phase)(max_over_time(sub2api_request_phase_max_seconds{phase!="headers_end",' in nc['nc_phase_max']['targets'][0]['expr']
+tail = nc['nc_tail_over_300s']
+assert 'histogram_fraction(300, +Inf, sum by (phase)(rate(sub2api_request_phase_seconds{phase!="headers_end",' in tail['targets'][0]['expr']
+assert tail['fieldConfig']['defaults']['thresholds']['steps'] == [
+    {'color': ns[color], 'value': value}
+    for color, value in [('GRAY', None), ('GREEN', 0), ('YELLOW', 0.01), ('RED', 0.05)]
+]
+assert all('color' not in field for field in named_fields(tail).values())
+assert set(named_fields(tail)) == set(named_fields(nc['nc_phase_p95'])) == set(named_fields(nc['nc_phase_max']))
+body = nc['nc_body_p95']
+assert body['type'] == 'table' and len(body['targets']) == 3
+assert body['transformations'] == ns['join_and_hide_time']('endpoint_class', 3)
+assert all(target['format'] == 'table' for target in body['targets'])
+for target, quantile in zip(body['targets'], ('0.50', '0.95')):
+    assert f'histogram_quantile({quantile}, sum by (endpoint_class)(rate(sub2api_request_body_bytes{{' in target['expr']
+assert body['targets'][2]['expr'] == nc['nc_body_max']['targets'][0]['expr']
+assert 'max by (endpoint_class)(max_over_time(sub2api_request_body_max_bytes{' in body['targets'][2]['expr']
+columns = named_fields(body)
+assert columns['endpoint_class']['displayName'] == '端点类别'
+for key, name in [('Value #A', 'P50'), ('Value #B', 'P95'), ('Value #C', '真实 Max')]:
+    assert columns[key]['displayName'] == name and columns[key]['unit'] == 'bytes'
 assert 'sub2api_client_abort_total' in nc['nc_aborts']['targets'][0]['expr']
 assert 'sub2api_ws_active_connections' in nc['nc_ws_active']['targets'][0]['expr']
 assert 'sub2api_ws_connections_total' in nc['nc_ws_events']['targets'][0]['expr']
-assert nc['nc_ws_active']['gridPos'] == {'h': 9, 'w': 8, 'x': 0, 'y': 24}
-assert nc['nc_ws_events']['gridPos'] == {'h': 9, 'w': 16, 'x': 8, 'y': 24}
+assert nc['nc_ws_active']['gridPos'] == {'h': 9, 'w': 8, 'x': 0, 'y': 33}
+assert nc['nc_ws_events']['gridPos'] == {'h': 9, 'w': 16, 'x': 8, 'y': 33}
 for pid in ('nc_ws_active', 'nc_ws_events'):
     expr = nc[pid]['targets'][0]['expr']
     assert 'sub2api_request_phase_seconds' not in expr
@@ -235,6 +290,34 @@ def case(name, inputs, checks, eval_time='10m'):
 
 
 tests = []
+# Each minute adds one observation per histogram. Only the response sample
+# (600s, in the 512–1024s bucket) exceeds the 300s tail threshold.
+tests.append(case('native phase histograms and observed maxima', [
+    dict(series='sub2api_request_phase_seconds{phase="headers_end",endpoint_class="chat"}',
+         values='{{schema:0 count:0 sum:0}}+{{schema:0 count:1 sum:1.5 offset:1 buckets:[1]}}x20'),
+    dict(series='sub2api_first_content_token_seconds{endpoint_class="chat"}',
+         values='{{schema:0 count:0 sum:0}}+{{schema:0 count:1 sum:3 offset:2 buckets:[1]}}x20'),
+    dict(series='sub2api_request_phase_seconds{phase="response",endpoint_class="chat"}',
+         values='{{schema:0 count:0 sum:0}}+{{schema:0 count:1 sum:600 offset:10 buckets:[1]}}x20'),
+    dict(series='sub2api_request_phase_max_seconds{phase="response",endpoint_class="chat"}',
+         values='0+0x6 600 0+0x12'),
+    dict(series='sub2api_request_body_max_bytes{endpoint_class="chat"}',
+         values='0+0x6 4096 0+0x12'),
+], [
+    (f"round({promql(first_byte['expr'])})", [('{}', 2)]),
+    (f"round({promql(first_token['expr'])})", [('{}', 4)]),
+    (f"round({promql(response['expr'])})", [('{}', 989)]),
+    (promql(ov['ov_share']['targets'][0]['expr']), [('{phase="response"}', 600)]),
+    (promql(tail['targets'][0]['expr']), [('{phase="response"}', 1)]),
+    (promql(nc['nc_phase_max']['targets'][0]['expr']), [('{phase="response"}', 600)]),
+    (promql(nc['nc_body_max']['targets'][0]['expr']), [('{endpoint_class="chat"}', 4096)]),
+], eval_time='20m'))
+
+tests.append(case('zero-duration waits have no extreme tail', [
+    dict(series='sub2api_request_phase_seconds{phase="wait",endpoint_class="chat"}',
+         values='{{schema:3 count:0 sum:0 z_bucket_w:0.001}}+{{schema:3 count:100 sum:0 z_bucket:100 z_bucket_w:0.001}}x20'),
+], [(promql(tail['targets'][0]['expr']), [('{phase="wait"}', 0)])]))
+
 fallback = ns['with_no_data']('w5_dashboard_fixture')
 for name, values, expected in [
     ('labelled data', [('a', 7), ('b', 2)],

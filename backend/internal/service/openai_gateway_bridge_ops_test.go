@@ -259,6 +259,8 @@ func TestOpenAIBridgeOpsMatrix(t *testing.T) {
 					require.Equal(t, wantReason, all["sub2api_gateway_requests_total"][0].labels["failure_reason"])
 					ttft := uint64(0)
 					for _, m := range all["sub2api_upstream_ttft_seconds"] {
+						require.Equal(t, "chat", m.labels["endpoint_class"])
+						require.Equal(t, "unknown", m.labels["account"])
 						ttft += m.count
 					}
 					wantTTFT := uint64(0)
@@ -290,12 +292,22 @@ func TestOpenAIBridgeOpsMatrix(t *testing.T) {
 					phaseCount := 0
 					total := 0.0
 					for _, m := range all["sub2api_request_phase_seconds"] {
+						require.Equal(t, "chat", m.labels["endpoint_class"])
 						if m.labels["phase"] != "headers_end" {
 							phaseCount++
 							total += m.sum
 							require.GreaterOrEqual(t, m.sum, 0.0)
 							require.EqualValues(t, 1, m.count)
 						}
+					}
+					require.Equal(t, "chat", all["sub2api_gateway_request_duration_seconds"][0].labels["endpoint_class"])
+					content := all["sub2api_first_content_token_seconds"]
+					if !stream {
+						require.Empty(t, content)
+					} else if scenario == "SSE" {
+						require.Len(t, content, 1)
+						require.Equal(t, "chat", content[0].labels["endpoint_class"])
+						require.EqualValues(t, 1, content[0].count)
 					}
 					require.Equal(t, 6, phaseCount)
 					require.LessOrEqual(t, total, terminal.Sub(entry).Seconds()+.002)
@@ -380,6 +392,7 @@ func TestOpenAIBridgeOpsInternalRetries(t *testing.T) {
 			all = forwardOpsGather(t, reg)
 			require.Equal(t, 1.0, forwardOpsCounter(all, "sub2api_upstream_requests_total"))
 			require.EqualValues(t, 1, all["sub2api_upstream_ttft_seconds"][0].count)
+			require.Equal(t, "responses", all["sub2api_upstream_ttft_seconds"][0].labels["endpoint_class"])
 			require.Equal(t, "first_success", all["sub2api_attempts_total"][0].labels["outcome"])
 		})
 	}
@@ -414,4 +427,103 @@ func TestOpenAIBridgeOpsPerInvocation(t *testing.T) {
 			require.Equal(t, 1.0, forwardOpsCounter(all, "sub2api_gateway_requests_total"))
 		})
 	}
+}
+
+func TestOpenAIWSHTTPBridgeObservesClientStreamMode(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			metrics, err := monitoring.NewOpsMetrics(reg)
+			require.NoError(t, err)
+			sink := &openAIStreamSampleSink{}
+			ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, nil, sink)
+			ctx, rec := monitoring.BeginGatewayRequest(ctx, "/v1/responses", metrics)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil).WithContext(ctx)
+			account := bridgeOpsAccount("chat_responses")
+			upstream := &forwardOpsUpstream{responses: func(int) *http.Response {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: &streamReadCloser{payload: []byte(responsesOpsSSE), err: io.ErrUnexpectedEOF}}
+			}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			payload := []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-4o","stream":%t,"input":"hello"}`, stream))
+			_, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "gpt-4o", "", "", "", "", 1, func([]byte) error { return nil })
+			require.NoError(t, err)
+			require.True(t, rec.ResponseCompleted())
+			rec.Finalize(monitoring.FinalizeInput{Status: http.StatusSwitchingProtocols})
+			require.Equal(t, "complete", *sink.sample.BytesUpReqTotalStatus)
+			require.Equal(t, "complete", *sink.sample.BytesRespUpstreamStatus)
+			require.Equal(t, stream, sink.sample.FirstContentTokenMs != nil)
+			require.Equal(t, "success", *sink.sample.Result)
+			all := forwardOpsGather(t, reg)
+			require.EqualValues(t, 1, all["sub2api_upstream_ttft_seconds"][0].count)
+			require.EqualValues(t, 1, *sink.sample.AttemptCount)
+		})
+	}
+}
+
+type ccOpsWriteFailure struct {
+	*httptest.ResponseRecorder
+	marker string
+	failed bool
+}
+
+func (w *ccOpsWriteFailure) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.marker) {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+func (w *ccOpsWriteFailure) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
+
+func TestResponsesChatFallbackDownstreamAbort(t *testing.T) {
+	for _, marker := range []string{"response.created", "response.completed", "[DONE]"} {
+		t.Run(marker, func(t *testing.T) {
+			metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+			require.NoError(t, err)
+			sink := &openAIStreamSampleSink{}
+			ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, nil, sink)
+			ctx, rec := monitoring.BeginGatewayRequest(ctx, "/v1/responses", metrics)
+			w := &ccOpsWriteFailure{ResponseRecorder: httptest.NewRecorder(), marker: marker}
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+			resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(bridgeOpsChatSSE))}
+			attempt := rec.StartAttempt("test")
+			handle := attempt.Sent()
+			attempt.UseResponseFor(handle)
+			resp.Body = monitoring.ObserveResponseBody(rec, attempt, handle, resp.Body)
+			svc := OpenAIGatewayService{cfg: &config.Config{}}
+			result, err := svc.streamChatCompletionsAsResponses(ctx, c, resp, "gpt-4o", nil, nil, false, nil, "gpt-4o", "gpt-4o", nil, nil, time.Now())
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.True(t, w.failed)
+			require.NoError(t, ctx.Err())
+			require.Equal(t, 5, result.Usage.OutputTokens)
+			require.True(t, rec.ClientAborted())
+			require.False(t, rec.ResponseCompleted())
+			rec.Finalize(monitoring.FinalizeInput{Status: 200})
+			require.Equal(t, "client_abort", *sink.sample.Result)
+			require.NotEqual(t, "complete", *sink.sample.BytesRespDownstreamStatus)
+			require.Equal(t, "partial", *sink.sample.BytesRespUpstreamStatus)
+		})
+	}
+}
+
+func TestResponsesChatFallbackDownstreamAbortThenScanError(t *testing.T) {
+	metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+	require.NoError(t, err)
+	ctx, rec := monitoring.BeginGatewayRequest(context.Background(), "/v1/responses", metrics)
+	w := &ccOpsWriteFailure{ResponseRecorder: httptest.NewRecorder(), marker: "response.output_text.delta"}
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)
+	resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: &streamReadCloser{payload: []byte(strings.Split(bridgeOpsChatSSE, "data: [DONE]")[0]), err: io.ErrUnexpectedEOF}}
+	svc := OpenAIGatewayService{cfg: &config.Config{}}
+	result, err := svc.streamChatCompletionsAsResponses(ctx, c, resp, "gpt-4o", nil, nil, false, nil, "gpt-4o", "gpt-4o", nil, nil, time.Now())
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.True(t, w.failed)
+	require.NoError(t, ctx.Err())
+	require.NotNil(t, result)
+	require.True(t, result.ClientDisconnect)
+	require.True(t, rec.ClientAborted())
 }

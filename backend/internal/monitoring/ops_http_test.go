@@ -132,7 +132,7 @@ func TestOpsHTTPResponseLifecycle(t *testing.T) {
 			if tc.complete {
 				wantCoverage = 1
 			}
-			require.Equal(t, wantCoverage, h.coverage.counts.bytes, "M-9 requires all four directions complete")
+			require.Equal(t, wantCoverage, h.coverage.buckets[h.coverage.current].bytes, "M-9 requires all four directions complete")
 		})
 	}
 }
@@ -394,7 +394,7 @@ func TestOpsHTTPResponseIdentityAcrossSends(t *testing.T) {
 	h.r.Finalize(FinalizeInput{Status: 200})
 	all := readRecorderMetrics(t, h.registry)
 	require.Equal(t, 7.0, counters(all["sub2api_transfer_bytes_total"]), "all physically consumed response bytes count, including unselected responses")
-	ttft := metricWithLabels(t, all, "sub2api_upstream_ttft_seconds", map[string]string{"account": "accounta"})
+	ttft := metricWithLabels(t, all, "sub2api_upstream_ttft_seconds", map[string]string{"endpoint_class": "responses", "account": "accounta"})
 	require.EqualValues(t, 1, ttft.count)
 	require.InDelta(t, .05, ttft.sum, 1e-9)
 }
@@ -416,6 +416,7 @@ func TestOpsHTTPResponseFallbackDoesNotSettleTTFT(t *testing.T) {
 
 type opsHTTPUnblockBody struct {
 	started, release chan struct{}
+	returnRead       chan struct{}
 	start, closeOnce sync.Once
 	closes           atomic.Int32
 	closeErr         error
@@ -424,6 +425,9 @@ type opsHTTPUnblockBody struct {
 func (b *opsHTTPUnblockBody) Read([]byte) (int, error) {
 	b.start.Do(func() { close(b.started) })
 	<-b.release
+	if b.returnRead != nil {
+		<-b.returnRead
+	}
 	return 0, io.ErrClosedPipe
 }
 func (b *opsHTTPUnblockBody) Close() error {
@@ -480,6 +484,45 @@ func TestOpsHTTPCloseUnblocksRead(t *testing.T) {
 			require.EqualValues(t, 2, raw.closes.Load(), "each explicit Close reaches the original body")
 		})
 	}
+}
+
+func TestOpsHTTPInterruptedReadPreservesCompletedClose(t *testing.T) {
+	h := newRecorderHarness(t)
+	h.body()
+	h.r.MarkBytesComplete("req_upstream")
+	a := h.r.StartAttempt("Account.A")
+	handle := a.Sent()
+	a.NoteHeadersFor(handle, 200)
+	a.UseResponseFor(handle)
+	h.r.MarkBytesComplete("resp_downstream")
+	raw := &opsHTTPUnblockBody{
+		started:    make(chan struct{}),
+		release:    make(chan struct{}),
+		returnRead: make(chan struct{}),
+	}
+	body := ObserveResponseBody(h.r, a, handle, raw)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := body.Read(make([]byte, 1))
+		readErr <- err
+	}()
+	<-raw.started
+	h.r.MarkResponseComplete()
+	h.clock.at(100)
+	closeErr := body.Close()
+	// Deliver the interrupted read only after Close has recorded body completion.
+	close(raw.returnRead)
+	require.ErrorIs(t, <-readErr, io.ErrClosedPipe)
+	require.NoError(t, closeErr)
+	require.Equal(t, h.clock.now(), handle.bodyAt)
+	require.NoError(t, handle.bodyErr)
+	require.True(t, h.r.ResponseCompleted())
+	require.Equal(t, "complete", h.r.bytes["resp_upstream"].status)
+
+	a.Done("success", "", FailureEvidence{})
+	h.r.Finalize(FinalizeInput{Status: 200})
+	all := readRecorderMetrics(t, h.registry)
+	require.Equal(t, 1.0, metricWithLabels(t, all, "sub2api_metric_coverage_ratio", map[string]string{"kind": "bytes"}).gauge)
 }
 
 type opsHTTPAtomicBody struct{ reads, closes atomic.Int64 }
@@ -591,4 +634,127 @@ func TestOpsHTTPDecoratedObservationReinstallation(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestOpsHTTPResponseProtocolCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readErr  error
+		closeErr error
+		abort    bool
+		want     string
+	}{
+		{name: "terminal event", want: "complete"},
+		{name: "broken stream", readErr: io.ErrUnexpectedEOF, want: "partial"},
+		{name: "client abort", abort: true, want: "partial"},
+		{name: "failed close", closeErr: io.ErrClosedPipe, want: "partial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRecorderHarness(t)
+			a := h.r.StartAttempt("Account.A")
+			handle := a.Sent()
+			a.NoteHeadersFor(handle, 200)
+			a.UseResponseFor(handle)
+			raw := &opsScriptBody{results: []opsBodyResult{{"data", tc.readErr}}, closeErr: tc.closeErr}
+			body := ObserveResponseBody(h.r, a, handle, raw)
+			n, err := body.Read(make([]byte, 8))
+			require.Equal(t, 4, n)
+			require.Equal(t, tc.readErr, err)
+			h.r.MarkResponseComplete()
+			if tc.abort {
+				h.r.MarkClientAbort("response")
+				h.r.MarkResponseComplete()
+			}
+			require.Equal(t, tc.closeErr, body.Close())
+			require.Equal(t, byteObservation{4, tc.want}, h.r.bytes["resp_upstream"])
+			require.False(t, handle.bodyAt.IsZero())
+			if tc.want == "complete" {
+				require.NoError(t, handle.bodyErr)
+				require.True(t, h.r.ResponseCompleted())
+			} else {
+				require.Error(t, handle.bodyErr)
+				require.False(t, h.r.ResponseCompleted())
+			}
+		})
+	}
+}
+
+func TestOpsHTTPRetryResponseCompletion(t *testing.T) {
+	for _, order := range []string{"close_before_retry", "close_after_retry"} {
+		t.Run(order, func(t *testing.T) {
+			h := newRecorderHarness(t)
+			open := func(data string) (*http.Response, *OpsResponse) {
+				a := h.r.StartAttempt("Account.A")
+				handle := a.Sent()
+				resp := &http.Response{Body: io.NopCloser(strings.NewReader(data))}
+				require.Nil(t, ResponseHandle(resp))
+				resp.Body = ObserveResponseBody(h.r, a, handle, resp.Body)
+				require.Same(t, handle, ResponseHandle(resp))
+				a.NoteHeadersFor(handle, 200)
+				a.UseResponseFor(handle)
+				return resp, handle
+			}
+			event := "data: response.failed\n\n"
+			first, r1 := open(event)
+			_, err := io.ReadFull(first.Body, make([]byte, len(event)))
+			require.NoError(t, err)
+			h.r.MarkResponseComplete()
+			if order == "close_before_retry" {
+				require.NoError(t, first.Body.Close())
+			}
+
+			second, r2 := open("12345truncated")
+			n, err := second.Body.Read(make([]byte, 5))
+			require.NoError(t, err)
+			require.Equal(t, 5, n)
+			require.NoError(t, second.Body.Close())
+			if order == "close_after_retry" {
+				require.NoError(t, first.Body.Close())
+			}
+			require.NoError(t, r1.bodyErr)
+			require.ErrorIs(t, r2.bodyErr, io.ErrUnexpectedEOF)
+			require.True(t, h.r.ResponseCompletedFor(r1))
+			require.False(t, h.r.ResponseCompletedFor(r2))
+			require.False(t, h.r.ResponseCompleted())
+			require.Equal(t, byteObservation{int64(len(event) + 5), "partial"}, h.r.bytes["resp_upstream"])
+		})
+	}
+}
+
+func TestOpsHTTPRetryReadErrors(t *testing.T) {
+	h := newRecorderHarness(t)
+	first := ObserveResponseBody(h.r, nil, nil, &opsScriptBody{results: []opsBodyResult{{"x", io.ErrUnexpectedEOF}}})
+	_, err := first.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.True(t, h.r.ResponseReadErr())
+
+	second := ObserveResponseBody(h.r, nil, nil, io.NopCloser(strings.NewReader("ok")))
+	require.False(t, h.r.ResponseReadErr())
+	r1 := ResponseHandle(&http.Response{Body: first})
+	r2 := ResponseHandle(&http.Response{Body: second})
+	require.NotSame(t, r1, r2)
+	_, err = io.ReadFull(second, make([]byte, 2))
+	require.NoError(t, err)
+	h.r.MarkResponseCompleteFor(r2)
+	h.r.MarkResponseReadErrorFor(r1)
+	require.NoError(t, second.Close())
+	require.NoError(t, first.Close())
+	require.True(t, h.r.ResponseCompleted())
+	require.False(t, h.r.ResponseReadErr())
+	require.Equal(t, byteObservation{3, "complete"}, h.r.bytes["resp_upstream"])
+}
+
+func TestOpsHTTPNewBodyWithAlreadyBoundHandle(t *testing.T) {
+	h := newRecorderHarness(t)
+	a := h.r.StartAttempt("Account.A")
+	handle := a.Sent()
+	first := ObserveResponseBody(h.r, a, handle, http.NoBody)
+	h.r.MarkResponseCompleteFor(handle)
+	second := ObserveResponseBody(h.r, a, handle, io.NopCloser(strings.NewReader("unread")))
+	require.NotSame(t, handle, ResponseHandle(&http.Response{Body: second}))
+	require.NoError(t, second.Close())
+	require.NoError(t, first.Close())
+	require.False(t, h.r.ResponseCompleted())
+	require.True(t, h.r.ResponseCompletedFor(handle))
+	require.Equal(t, "partial", h.r.bytes["resp_upstream"].status)
 }

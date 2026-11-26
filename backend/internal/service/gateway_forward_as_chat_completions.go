@@ -435,11 +435,13 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
+	contentToken := newForwardContentToken(nil, c)
 	firstChunk := true
 	writerSizeBeforeStream := c.Writer.Size()
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_cc", requestID)
 	defer stream.stop()
+	defer func() { settleForwardStreamDisconnect(nil, c, stream.clientDisconnected) }()
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -488,6 +490,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			c.Writer.Flush()
 			return
 		}
+		contentToken.anthropicEvent(event)
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -526,7 +529,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	}
 
 	for {
-		line, ok := stream.nextLine()
+		line, ok := nextAnthropicCompatObservedLine(stream, c)
 		if !ok {
 			break
 		}
@@ -535,7 +538,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			continue
 		}
 
-		dataLine, ok := stream.nextLine()
+		dataLine, ok := nextAnthropicCompatObservedLine(stream, c)
 		if !ok {
 			break
 		}
@@ -559,6 +562,9 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			break
 		}
 		processAnthropicEvent(&event)
+		if event.Type == "message_stop" && !stream.clientDisconnected {
+			markForwardResponseComplete(nil, c, resp.Body)
+		}
 	}
 
 	if failure := stream.failure(); failure != nil {

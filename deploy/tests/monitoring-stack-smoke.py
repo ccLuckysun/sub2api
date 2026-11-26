@@ -103,7 +103,8 @@ def main():
                             for asset in ('compose-deploy.sh', 'docker-compose.monitoring.yml', 'monitoring.env.example',
                                           'monitoring/render-prometheus-config.sh', 'monitoring/prometheus.yml.tmpl',
                                           'monitoring/prometheus/rules/chain.yml', 'monitoring/prometheus/rules/infra.yml',
-                                          'monitoring/prometheus/rules/slo.yml', 'monitoring/alertmanager',
+                                          'monitoring/prometheus/rules/slo.yml', 'monitoring/prometheus/rules/ttft.yml',
+                                          'monitoring/alertmanager',
                                           'monitoring/backup/snapshot.sh', 'monitoring/backup/crontab.example',
                                           'monitoring/grafana/dashboard-preflight.sh', 'monitoring/grafana/provisioning',
                                           'monitoring/grafana/dashboards'):

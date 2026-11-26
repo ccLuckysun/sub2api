@@ -32,7 +32,7 @@ func TestProductionObservabilityOrder(t *testing.T) {
 			runtime := monitoring.NewOpsRuntime(instruments.Ops)
 			var minute atomic.Int64
 			runtime.Coverage = monitoring.NewOpsCoverage(instruments.Ops.Coverage, func() time.Time { return time.Unix(0, 0).Add(time.Duration(minute.Load()) * time.Minute) })
-			runtime.Coverage.Entry() // Incomplete sentinel to prove exact entry denominator.
+			runtime.Coverage.Entry() // This request stays in flight while the middleware finalizes the next one.
 			r := gin.New()
 			installObservability(r, cfg, middleware.ProvideMetricsMiddleware(cfg, instruments.Metrics), runtime)
 			authSawRecorder := false
@@ -81,7 +81,7 @@ func TestProductionObservabilityOrder(t *testing.T) {
 			require.Equal(t, 1.0, testutil.ToFloat64(instruments.Metrics.RequestsTotal.WithLabelValues("POST", "/v1/messages", fmt.Sprint(status), "other")), "baseline metrics must see Recovery's final status")
 			minute.Store(1)
 			runtime.Coverage.Flush()
-			require.Equal(t, .5, testutil.ToFloat64(instruments.Ops.Coverage.WithLabelValues("request")))
+			require.Equal(t, 1.0, testutil.ToFloat64(instruments.Ops.Coverage.WithLabelValues("request")))
 		})
 	}
 }

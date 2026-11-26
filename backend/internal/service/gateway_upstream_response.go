@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/tidwall/gjson"
@@ -687,6 +689,108 @@ func writeGatewayErrorResponse(c *gin.Context, status int, errType, message stri
 	c.JSON(status, payload)
 }
 
+// The stream consumer owns this marker. Legacy FirstTokenMs can include protocol
+// metadata and is also used outside monitoring. Keep its original semantics.
+type forwardContentToken struct {
+	rec *monitoring.OpsRecorder
+}
+
+func newForwardContentToken(ctx context.Context, c *gin.Context) (token forwardContentToken) {
+	observeForwardOps(func() { token.rec = opsRecorderFromContext(ctx, c) })
+	return token
+}
+
+// A nil predicate means the parser has already identified a content chunk.
+func (t *forwardContentToken) markIf(meaningful func() bool) {
+	if t.rec == nil {
+		return
+	}
+	observeForwardOps(func() {
+		if meaningful != nil && !meaningful() {
+			return
+		}
+		if !t.rec.ClientAborted() {
+			t.rec.MarkFirstContentToken()
+		}
+		t.rec = nil
+	})
+}
+
+func anthropicEventHasContent(event *apicompat.AnthropicStreamEvent) bool {
+	switch event.Type {
+	case "content_block_start":
+		block := event.ContentBlock
+		return block != nil && (isMeaningfulAntigravityCompatEvent(event) ||
+			(block.Type == "redacted_thinking" && block.Data != "") ||
+			(block.Type == "server_tool_use" && block.Name != ""))
+	case "content_block_delta":
+		return isMeaningfulAntigravityCompatEvent(event)
+	}
+	return false
+}
+
+func (t *forwardContentToken) anthropicEvent(event *apicompat.AnthropicStreamEvent) {
+	t.markIf(func() bool { return event != nil && anthropicEventHasContent(event) })
+}
+
+func (t *forwardContentToken) anthropicData(data string) {
+	t.markIf(func() bool {
+		var event apicompat.AnthropicStreamEvent
+		return json.Unmarshal([]byte(data), &event) == nil && anthropicEventHasContent(&event)
+	})
+}
+
+// Some provider transports do not install the HTTP attempt observer. Count the
+// bytes consumed by their parser without starting an attempt or owning Close.
+// ObserveResponseBody reuses a body that is already observed.
+func observeForwardStreamBody(ctx context.Context, c *gin.Context, body io.ReadCloser) io.ReadCloser {
+	observeForwardOps(func() {
+		body = monitoring.ObserveResponseBody(opsRecorderFromContext(ctx, c), nil, nil, body)
+	})
+	return body
+}
+
+func markForwardResponseComplete(ctx context.Context, c *gin.Context, body any) {
+	observeForwardOps(func() {
+		// Certify bytes counted on this body. An unobserved upstream would
+		// otherwise acquire a fabricated complete zero-byte observation.
+		observation, ok := body.(monitoring.OpsObservation)
+		if !ok || observation.OpsObservationDirection() != "resp_upstream" {
+			return
+		}
+		if (ctx != nil && ctx.Err() != nil) || (c != nil && c.Request != nil && c.Request.Context().Err() != nil) {
+			return
+		}
+		if rec := opsRecorderFromContext(ctx, c); rec != nil && !rec.ClientAborted() {
+			rec.MarkResponseComplete()
+		}
+	})
+}
+
+// Billing can drain to EOF after a client write fails. Settle after the drain
+// so transport EOF cannot certify that request's interrupted response.
+func settleForwardStreamDisconnect(ctx context.Context, c *gin.Context, disconnected bool) {
+	observeForwardOps(func() {
+		if !disconnected && (c == nil || c.Request == nil || !errors.Is(c.Request.Context().Err(), context.Canceled)) {
+			return
+		}
+		if rec := opsRecorderFromContext(ctx, c); rec != nil {
+			rec.MarkClientAbort("response")
+			rec.AddBytes("resp_upstream", 0, "partial")
+		}
+	})
+}
+
+// A decoder or bounded scanner can report an error after its underlying HTTP
+// reader already saw EOF. The protocol failure takes precedence for coverage.
+func markForwardStreamReadError(ctx context.Context, c *gin.Context) {
+	observeForwardOps(func() {
+		if rec := opsRecorderFromContext(ctx, c); rec != nil {
+			rec.MarkResponseReadError()
+		}
+	})
+}
+
 // streamingResult 流式响应结果
 type streamingResult struct {
 	usage            *ClaudeUsage
@@ -797,6 +901,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
+	contentToken := newForwardContentToken(ctx, c)
 	scanner := bufio.NewScanner(resp.Body)
 	// 设置更大的buffer以处理长行
 	maxLineSize := defaultMaxLineSize
@@ -918,6 +1023,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	needModelReplace := originalModel != mappedModel
 	clientModel := compositeClientModel(ctx, "")
 	clientDisconnected := false // 客户端断开标志，断开后继续读取上游以获取完整usage
+	defer func() { settleForwardStreamDisconnect(ctx, c, clientDisconnected) }()
 	sawTerminalEvent := false
 	useNoopDeltaKeepalive := c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
 	noopDeltaKeepaliveBlockIndex := -1
@@ -1128,6 +1234,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				markForwardStreamReadError(ctx, c)
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
@@ -1178,6 +1285,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					continue
 				}
 
+				wasTerminal := sawTerminalEvent
 				outputBlocks, data, usagePatch, err := processSSEEvent(pendingEventLines)
 				clear(pendingEventLines)
 				pendingEventLines = pendingEventLines[:0]
@@ -1204,6 +1312,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						}
 					}
 					if data != "" {
+						contentToken.anthropicData(data)
 						if firstTokenMs == nil && data != "[DONE]" {
 							ms := int(time.Since(startTime).Milliseconds())
 							firstTokenMs = &ms
@@ -1212,6 +1321,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 							mergeSSEUsagePatch(usage, usagePatch)
 						}
 					}
+				}
+				if !wasTerminal && sawTerminalEvent && !clientDisconnected {
+					markForwardResponseComplete(ctx, c, resp.Body)
 				}
 				continue
 			}

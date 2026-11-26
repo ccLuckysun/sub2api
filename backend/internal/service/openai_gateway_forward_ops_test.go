@@ -17,10 +17,13 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	pluginv1 "github.com/Wei-Shaw/sub2api/pkg/pluginapi/v1"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	hcplugin "github.com/hashicorp/go-plugin"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 const responsesOpsJSON = `{"id":"resp_fixed","object":"response","model":"gpt-4o","status":"completed","output":[{"type":"message","id":"msg_fixed","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":11,"output_tokens":5,"total_tokens":16}}`
@@ -246,6 +249,8 @@ func TestOpenAIResponsesOpsMatrix(t *testing.T) {
 					require.Equal(t, wantReason, all["sub2api_gateway_requests_total"][0].labels["failure_reason"])
 					ttft := uint64(0)
 					for _, m := range all["sub2api_upstream_ttft_seconds"] {
+						require.Equal(t, "responses", m.labels["endpoint_class"])
+						require.Equal(t, "unknown", m.labels["account"])
 						ttft += m.count
 					}
 					wantTTFT := uint64(0)
@@ -286,12 +291,22 @@ func TestOpenAIResponsesOpsMatrix(t *testing.T) {
 					phases := 0
 					totalDuration := 0.0
 					for _, m := range all["sub2api_request_phase_seconds"] {
+						require.Equal(t, "responses", m.labels["endpoint_class"])
 						if m.labels["phase"] != "headers_end" {
 							phases++
 							totalDuration += m.sum
 							require.GreaterOrEqual(t, m.sum, 0.0)
 							require.EqualValues(t, 1, m.count)
 						}
+					}
+					require.Equal(t, "responses", all["sub2api_gateway_request_duration_seconds"][0].labels["endpoint_class"])
+					content := all["sub2api_first_content_token_seconds"]
+					if !stream {
+						require.Empty(t, content)
+					} else if scenario == "SSE" {
+						require.Len(t, content, 1)
+						require.Equal(t, "responses", content[0].labels["endpoint_class"])
+						require.EqualValues(t, 1, content[0].count)
 					}
 					require.Equal(t, 6, phases)
 					require.GreaterOrEqual(t, totalDuration, forwardBefore.Sub(entryBefore).Seconds()-.002)
@@ -415,4 +430,657 @@ func TestOpenAIResponsesOpsSemanticOutputTimeout(t *testing.T) {
 	require.Equal(t, 1.0, forwardOpsCounter(all, "sub2api_upstream_requests_total"))
 	require.Equal(t, "timeout", all["sub2api_gateway_requests_total"][0].labels["result"])
 	require.Equal(t, "upstream_read_timeout", all["sub2api_gateway_requests_total"][0].labels["failure_reason"])
+}
+
+type openAIStreamSampleSink struct {
+	sample monitoring.OpsSample
+}
+
+func (s *openAIStreamSampleSink) Submit(sample monitoring.OpsSample) bool {
+	s.sample = sample
+	return true
+}
+
+func TestOpenAIResponsesWSV2StreamObservations(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			const accountName = "ws-ops"
+			reg := prometheus.NewRegistry()
+			metrics, err := monitoring.NewOpsMetrics(reg)
+			require.NoError(t, err)
+			sink := &openAIStreamSampleSink{}
+			coverage := monitoring.NewOpsCoverage(metrics.Coverage, nil)
+			ctx := monitoring.WithOpsRecorderDependencies(context.Background(), monitoring.NewAccountLabels([]string{accountName}), coverage, sink)
+			ctx, rec := monitoring.BeginGatewayRequest(ctx, "/v1/responses", metrics)
+			body := fmt.Sprintf(`{"model":"gpt-5.5","input":"hello","stream":%t}`, stream)
+			rec.MarkBodyRead(int64(len(body)), int64(len(body)), "complete")
+			writer := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(writer)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)).WithContext(ctx)
+			c.Request.Header.Set("User-Agent", "unit-test-agent/1.0")
+
+			preamble := `{"type":"response.created","response":{"id":"resp_fixed"}}`
+			// A physical message can contain multiple JSON documents. Count the
+			// original length, including the whitespace between documents.
+			deltas := `{"type":"response.output_text.delta","delta":""}  {"type":"response.output_text.delta","delta":"hello"}`
+			terminal := `{"type":"response.completed","response":` + responsesOpsJSON + `}`
+			conn := &openAIWSCaptureConn{events: [][]byte{[]byte(preamble), []byte(deltas), []byte(terminal)}}
+			cfg := newOpenAIWSV2TestConfig()
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+			pool := newOpenAIWSConnPool(cfg)
+			t.Cleanup(pool.Close)
+			pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: conn})
+			svc := &OpenAIGatewayService{cfg: cfg, cache: &stubGatewayCache{}, httpUpstream: &httpUpstreamRecorder{},
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), openaiWSPool: pool, toolCorrector: NewCodexToolCorrector()}
+			account := &Account{ID: 5882, Name: accountName, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Status: StatusActive, Schedulable: true, Concurrency: 1, Credentials: map[string]any{"api_key": "sk-test"},
+				Extra: map[string]any{"responses_websockets_v2_enabled": true}}
+			result, err := svc.Forward(ctx, c, account, []byte(body))
+			require.NoError(t, err)
+			require.True(t, result.OpenAIWSMode)
+			require.Equal(t, 1.0, forwardOpsCounter(forwardOpsGather(t, reg), "sub2api_upstream_requests_total"))
+			rec.AddBytes("resp_downstream", int64(writer.Body.Len()), "complete")
+			rec.Finalize(monitoring.FinalizeInput{Status: writer.Code})
+
+			all := forwardOpsGather(t, reg)
+			phases := all["sub2api_request_phase_seconds"]
+			require.Len(t, phases, 7)
+			for _, m := range phases {
+				require.Equal(t, "responses", m.labels["endpoint_class"])
+				require.EqualValues(t, 1, m.count)
+			}
+			upstream := all["sub2api_upstream_ttft_seconds"]
+			require.Len(t, upstream, 1)
+			require.Equal(t, map[string]string{"account": accountName, "endpoint_class": "responses"}, upstream[0].labels)
+			require.EqualValues(t, 1, upstream[0].count)
+			content := all["sub2api_first_content_token_seconds"]
+			if stream {
+				require.Len(t, content, 1)
+				require.Equal(t, "responses", content[0].labels["endpoint_class"])
+				require.EqualValues(t, 1, content[0].count)
+				require.LessOrEqual(t, upstream[0].sum, content[0].sum)
+				require.LessOrEqual(t, content[0].sum, all["sub2api_gateway_request_duration_seconds"][0].sum)
+			} else {
+				require.Empty(t, content)
+			}
+			require.Equal(t, "success", *sink.sample.Result)
+			require.Equal(t, "complete", *sink.sample.BytesUpReqTotalStatus)
+			conn.mu.Lock()
+			payloadBytes := len(payloadAsJSONBytes(conn.lastWrite))
+			conn.mu.Unlock()
+			require.EqualValues(t, payloadBytes+1, *sink.sample.BytesUpReqTotal)
+			require.Equal(t, "complete", *sink.sample.BytesRespUpstreamStatus)
+			require.EqualValues(t, len(preamble)+len(deltas)+len(terminal), *sink.sample.BytesRespUpstream)
+			require.Equal(t, 1.0, testutil.ToFloat64(metrics.Coverage.WithLabelValues("bytes")))
+		})
+	}
+}
+
+func TestOpenAIResponsesSSEProtocolCompletion(t *testing.T) {
+	const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"
+	for _, tc := range []struct {
+		name, terminal, wantStatus string
+		abort                      bool
+	}{
+		{"done", "data: [DONE]\n\n", "complete", false},
+		{"completed", "data: {\"type\":\"response.completed\",\"response\":" + responsesOpsJSON + "}\n\n", "complete", false},
+		{"abort_then_done", "data: [DONE]\n\n", "partial", true},
+		{"read_error", "", "partial", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			metrics, err := monitoring.NewOpsMetrics(reg)
+			require.NoError(t, err)
+			sink := &openAIStreamSampleSink{}
+			ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, monitoring.NewOpsCoverage(metrics.Coverage, nil), sink)
+			ctx, rec := monitoring.BeginGatewayRequest(ctx, "/v1/responses", metrics)
+			body := `{"model":"gpt-4o","stream":true,"instructions":"test","input":"hello"}`
+			rec.MarkBodyRead(int64(len(body)), int64(len(body)), "complete")
+			writer := httptest.NewRecorder()
+			var downstream http.ResponseWriter = writer
+			if tc.abort {
+				downstream = &compatOpsFailWriter{writer}
+			}
+			c, _ := gin.CreateTestContext(downstream)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)).WithContext(ctx)
+			cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+			// An additional transport read fails. Only a protocol exit can
+			// achieve full coverage with this reader.
+			upstream := &forwardOpsUpstream{responses: func(int) *http.Response {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: &streamReadCloser{payload: []byte(delta + tc.terminal), err: io.ErrUnexpectedEOF}}
+			}}
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream,
+				rateLimitService: &RateLimitService{cfg: cfg, accountRepo: &forwardOpsAccountRepo{}}, deferredService: &DeferredService{}}
+			account := bridgeOpsAccount("chat_responses")
+			account.Extra["openai_passthrough"] = true
+			_, err = svc.Forward(ctx, c, account, []byte(body))
+			if tc.name == "read_error" {
+				require.Error(t, err)
+			} else if !tc.abort {
+				require.NoError(t, err)
+			}
+			rec.AddBytes("resp_downstream", int64(writer.Body.Len()), "complete")
+			rec.Finalize(monitoring.FinalizeInput{Status: writer.Code})
+			require.Equal(t, tc.wantStatus, *sink.sample.BytesRespUpstreamStatus)
+			require.Equal(t, tc.wantStatus == "complete", rec.ResponseCompleted())
+			wantCoverage := 0.0
+			if tc.wantStatus == "complete" {
+				wantCoverage = 1
+				all := forwardOpsGather(t, reg)
+				token := all["sub2api_first_content_token_seconds"][0]
+				require.LessOrEqual(t, all["sub2api_upstream_ttft_seconds"][0].sum, token.sum)
+				require.LessOrEqual(t, token.sum, all["sub2api_gateway_request_duration_seconds"][0].sum)
+			}
+			require.Equal(t, wantCoverage, testutil.ToFloat64(metrics.Coverage.WithLabelValues("bytes")))
+		})
+	}
+}
+
+func TestOpenAIStreamContentEvents(t *testing.T) {
+	for _, payload := range []string{
+		": keepalive", "[DONE]", `{"type":"response.output_text.delta","delta":{}}`, `{"type":"response.created"}`, `{"type":"response.output_text.delta","delta":""}`,
+		`{"choices":[],"usage":{"completion_tokens":1}}`, `{"choices":[{"delta":{"role":"assistant","content":""}}]}`,
+		`{"type":"message_start"}`, `{"type":"content_block_start","content_block":{"type":"text","text":""}}`,
+		`{"type":"response.completed","response":{"output":[]}}`,
+	} {
+		require.False(t, openAIStreamHasContent(payload, ""), payload)
+	}
+	for _, payload := range []string{
+		`{"type":"response.output_text.delta","delta":" "}`, `{"type":"response.reasoning_text.delta","delta":"think"}`,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"test"}}]}}]}`,
+		`{"type":"content_block_delta","delta":{"partial_json":"{"}}`,
+		`{"type":"content_block_delta","delta":{"thinking":"think"}}`,
+		`{"type":"image_generation.partial_image","b64_json":"abcd"}`,
+	} {
+		require.True(t, openAIStreamHasContent(payload, ""), payload)
+	}
+}
+
+func decoratedResponsesJSON() string { return `{"created_at":1700000000,` + responsesOpsJSON[1:] }
+
+type panicObservationBody struct{ io.ReadCloser }
+
+func (panicObservationBody) OpsObservationDirection() string            { panic("observation failed") }
+func (panicObservationBody) OpsResponseHandle() *monitoring.OpsResponse { return nil }
+
+type panicObservationUpstream struct{ forwardOpsUpstream }
+
+func (*panicObservationUpstream) Do(*http.Request, string, int64, int) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: panicObservationBody{io.NopCloser(strings.NewReader(decoratedResponsesJSON()))}}, nil
+}
+
+func TestOpenAIResponsesOpsPanickingResponseHandle(t *testing.T) {
+	metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+	require.NoError(t, err)
+	ctx, rec := monitoring.BeginGatewayRequest(context.Background(), "/v1/responses", metrics)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)
+	svc := OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: &panicObservationUpstream{}}
+	_, err = svc.Forward(ctx, c, bridgeOpsAccount("chat_responses"), []byte(`{"model":"gpt-4o","input":"hi"}`))
+	require.NoError(t, err)
+	require.JSONEq(t, decoratedResponsesJSON(), w.Body.String())
+	rec.Finalize(monitoring.FinalizeInput{Status: w.Code})
+}
+
+func runCountedWSForward(t *testing.T, conn openAIWSClientConn) (monitoring.OpsSample, error) {
+	t.Helper()
+	sink := &openAIStreamSampleSink{}
+	reg := prometheus.NewRegistry()
+	metrics, err := monitoring.NewOpsMetrics(reg)
+	require.NoError(t, err)
+	ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, nil, sink)
+	ctx, rec := monitoring.BeginGatewayRequest(ctx, "/v1/responses", metrics)
+	cfg := newOpenAIWSV2TestConfig()
+	pool := newOpenAIWSConnPool(cfg)
+	t.Cleanup(pool.Close)
+	pool.setClientDialerForTest(&openAIWSSingleConnDialer{conn})
+	svc := OpenAIGatewayService{cfg: cfg, openaiWSPool: pool, cache: &stubGatewayCache{}, toolCorrector: NewCodexToolCorrector()}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)
+	a := bridgeOpsAccount("chat_responses")
+	_, err = svc.forwardOpenAIWSV2(ctx, c, a, map[string]any{"model": "gpt-4o", "input": "hello", "stream": true}, "", "", "test", OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2}, false, true, "gpt-4o", "gpt-4o", time.Now(), 1, "", nil)
+	rec.Finalize(monitoring.FinalizeInput{Status: openAIWSTurnStatus(err, 0)})
+	if sink.sample.FirstContentTokenMs != nil {
+		hist := forwardOpsGather(t, reg)["sub2api_first_content_token_seconds"]
+		require.Len(t, hist, 1)
+		require.EqualValues(t, 1, hist[0].count)
+		require.InDelta(t, float64(*sink.sample.FirstContentTokenMs), hist[0].sum*1000, 1)
+	}
+	return sink.sample, err
+}
+
+func TestOpenAIWSV2ToolOnlyFirstContent(t *testing.T) {
+	const gap = 75 * time.Millisecond
+	conn := &openAIWSCaptureConn{events: [][]byte{
+		[]byte(`{"type":"response.created","response":{"id":"resp_1"}}`),
+		[]byte(`{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp_1","output":[]}}`),
+	}, readDelays: []time.Duration{0, gap, gap}}
+	sample, err := runCountedWSForward(t, conn)
+	require.NoError(t, err)
+	require.NotNil(t, sample.FirstContentTokenMs)
+	require.GreaterOrEqual(t, *sample.FirstContentTokenMs, int(gap.Milliseconds())-1)
+	require.GreaterOrEqual(t, *sample.TotalMs-*sample.FirstContentTokenMs, int(gap.Milliseconds())-1)
+}
+
+func TestOpenAIWSV2FailedWriteBytes(t *testing.T) {
+	sample, err := runCountedWSForward(t, &openAIWSCaptureConn{closed: true})
+	require.Error(t, err)
+	require.Equal(t, "partial", *sample.BytesUpReqTotalStatus)
+	require.Zero(t, *sample.BytesUpReqTotal)
+}
+
+func dialInMemoryOpsWebSocket(t *testing.T, serve func(*coderws.Conn, *http.Request)) *coderws.Conn {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept websocket: %v", err)
+			return
+		}
+		defer conn.CloseNow()
+		serve(conn, r)
+	})}}
+	server.Start()
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := coderws.Dial(ctx, server.URL, &coderws.DialOptions{HTTPClient: &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return listener.DialContext(ctx) }}}})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.CloseNow() })
+	return conn
+}
+
+func TestOpenAIWSV2WireRequestBytes(t *testing.T) {
+	wire := make(chan []byte, 1)
+	conn := dialInMemoryOpsWebSocket(t, func(conn *coderws.Conn, r *http.Request) {
+		_, payload, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		wire <- payload
+		_ = conn.Write(r.Context(), coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_1","output":[]}}`))
+	})
+	sample, err := runCountedWSForward(t, &coderOpenAIWSClientConn{conn: conn})
+	require.NoError(t, err)
+	payload := <-wire
+	require.Equal(t, byte('\n'), payload[len(payload)-1])
+	require.EqualValues(t, len(payload), *sample.BytesUpReqTotal)
+	require.Equal(t, "complete", *sample.BytesUpReqTotalStatus)
+}
+
+type wsTurnSampleChannel chan monitoring.OpsSample
+
+func (s wsTurnSampleChannel) Submit(sample monitoring.OpsSample) bool { s <- sample; return true }
+
+func TestOpenAIWSIngressTurnRecorderOwnership(t *testing.T) {
+	for _, mode := range []string{OpenAIWSIngressModePassthrough, OpenAIWSIngressModeCtxPool, OpenAIWSIngressModeHTTPBridge} {
+		t.Run(mode, func(t *testing.T) {
+			upstream := newStagedPassthroughConn()
+			account := passthroughLifecycleAccount()
+			account.Extra["openai_apikey_responses_websockets_v2_mode"] = mode
+			cfg := passthroughLifecycleConfig()
+			svc := newPassthroughLifecycleService(cfg, upstream)
+			pool := newOpenAIWSConnPool(cfg)
+			pool.setClientDialerForTest(&openAIWSSingleConnDialer{upstream})
+			t.Cleanup(pool.Close)
+			svc.openaiWSPool = pool
+			svc.httpUpstream = &forwardOpsUpstream{responses: func(int) *http.Response {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(responsesOpsSSE))}
+			}}
+			reg := prometheus.NewRegistry()
+			metrics, err := monitoring.NewOpsMetrics(reg)
+			require.NoError(t, err)
+			coverage := monitoring.NewOpsCoverage(metrics.Coverage, nil)
+			samples := make(wsTurnSampleChannel, 3)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			session := monitoring.WithOpsRecorderDependencies(ctx, monitoring.NewAccountLabels([]string{account.Name}), coverage, samples)
+			session = monitoring.WithOpsBaseMeta(session, monitoring.OpsRequestMeta{UserID: 1, APIKeyID: 2})
+			session = monitoring.WithOpsTurnFactory(session, metrics, "/v1/responses")
+			done := make(chan error, 1)
+			conn := dialInMemoryOpsWebSocket(t, func(conn *coderws.Conn, r *http.Request) {
+				_, first, err := conn.Read(ctx)
+				if err != nil {
+					done <- err
+					return
+				}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = r.WithContext(session)
+				hooks := &OpenAIWSIngressHooks{
+					BeforeRequest: func(turn int, _ []byte, _ string) error {
+						if turn == 3 {
+							return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "denied by local policy", nil)
+						}
+						return nil
+					},
+					BeforeTurn: func(turn int) error {
+						if turn == 2 {
+							time.Sleep(60 * time.Millisecond)
+						}
+						return nil
+					},
+					AfterTurn: func(_ int, result *OpenAIForwardResult, err error) {
+						if result == nil || err != nil {
+							return
+						}
+						rec := monitoring.RecorderFromContext(OpenAIWSTurnContext(session, c))
+						body, latency := rec.UsageLogFields()
+						if body == nil || latency == nil {
+							t.Error("missing pre-submit usage observations")
+						}
+						time.Sleep(20 * time.Millisecond)
+						rec.MarkFinish()
+					},
+				}
+				err = svc.ProxyResponsesWebSocketFromClient(session, c, conn, account, "sk-test", first, hooks)
+				if monitoring.RecorderFromContext(c.Request.Context()) != nil {
+					t.Error("session retained a turn recorder")
+				}
+				done <- err
+			})
+			lastTTFT := 0.0
+			var nextSentAt time.Time
+			turnBody := func(turn int) []byte {
+				return []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-4o","input":"turn %d"}`, turn))
+			}
+			for turn := 1; turn <= 2; turn++ {
+				body := turnBody(turn)
+				start := nextSentAt
+				if start.IsZero() {
+					if turn == 2 {
+						time.Sleep(50 * time.Millisecond)
+					}
+					start = time.Now()
+					require.NoError(t, conn.Write(ctx, coderws.MessageText, body))
+				}
+				if mode != OpenAIWSIngressModeHTTPBridge {
+					if mode == OpenAIWSIngressModePassthrough {
+						requirePassthroughUpstreamWrite(t, upstream, time.Second)
+					}
+					upstream.Send(`{"type":"response.output_text.delta","delta":"hi"}`)
+					upstream.Send(`{"type":"response.completed","response":` + responsesOpsJSON + `}`)
+				}
+				for {
+					_, msg, err := conn.Read(ctx)
+					require.NoError(t, err)
+					if strings.Contains(string(msg), `"response.completed"`) {
+						break
+					}
+				}
+				if mode == OpenAIWSIngressModePassthrough && turn == 1 {
+					// A client may send its next create immediately on terminal delivery.
+					nextSentAt = time.Now()
+					require.NoError(t, conn.Write(ctx, coderws.MessageText, turnBody(2)))
+				}
+				select {
+				case sample := <-samples:
+					require.Equal(t, "success", *sample.Result)
+					require.EqualValues(t, len(body), *sample.BytesInWire)
+					require.NotNil(t, sample.FirstContentTokenMs)
+					require.NotNil(t, sample.HeadersEndMs)
+					require.GreaterOrEqual(t, *sample.FinishMs, 19)
+					ttft := forwardOpsGather(t, reg)["sub2api_upstream_ttft_seconds"][0].sum
+					if turn == 2 {
+						require.GreaterOrEqual(t, *sample.GatewayMs+*sample.WaitMs, 59)
+						require.Less(t, ttft-lastTTFT, float64(*sample.TotalMs-59)/1000)
+					}
+					lastTTFT = ttft
+					require.LessOrEqual(t, *sample.TotalMs, int(time.Since(start).Milliseconds())+1)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			coverage.Flush()
+			for _, kind := range []string{"account", "user", "bytes", "request", "body_bytes"} {
+				require.Equal(t, 1.0, testutil.ToFloat64(metrics.Coverage.WithLabelValues(kind)), kind)
+			}
+			if mode == OpenAIWSIngressModePassthrough {
+				require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-4o","input":"denied"}`)))
+				_, _, err := conn.Read(ctx)
+				require.Error(t, err)
+				select {
+				case rejected := <-samples:
+					require.Zero(t, *rejected.AttemptCount)
+					require.Equal(t, 400, *rejected.HTTPStatus)
+					require.Equal(t, "rejected", *rejected.Result)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				require.Equal(t, 2.0, forwardOpsCounter(forwardOpsGather(t, reg), "sub2api_upstream_requests_total"))
+			} else {
+				require.NoError(t, conn.Close(coderws.StatusNormalClosure, "done"))
+			}
+			select {
+			case err := <-done:
+				if mode == OpenAIWSIngressModePassthrough {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Empty(t, samples)
+
+		})
+	}
+}
+
+type unexpectedEOFWSConn struct{ openAIWSCaptureConn }
+
+func (*unexpectedEOFWSConn) ReadMessage(context.Context) ([]byte, error) {
+	return nil, io.ErrUnexpectedEOF
+}
+
+func observeWSForward(t *testing.T, prewarm bool, conns ...openAIWSClientConn) monitoring.OpsSample {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	metrics, err := monitoring.NewOpsMetrics(reg)
+	require.NoError(t, err)
+	sink := &openAIStreamSampleSink{}
+	coverage := monitoring.NewOpsCoverage(metrics.Coverage, nil)
+	ctx := monitoring.WithOpsRecorderDependencies(context.Background(), nil, coverage, sink)
+	ctx, rec := monitoring.BeginGatewayRequest(ctx, "/v1/responses", metrics)
+	const body = `{"model":"gpt-4o","input":"hi","stream":true}`
+	rec.MarkBodyRead(int64(len(body)), int64(len(body)), "complete")
+	writer := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body)).WithContext(ctx)
+	cfg := newOpenAIWSV2TestConfig()
+	cfg.Gateway.OpenAIWS.PrewarmGenerateEnabled = prewarm
+	pool := newOpenAIWSConnPool(cfg)
+	t.Cleanup(pool.Close)
+	dialer := &openAIWSQueueDialer{conns: conns}
+	pool.setClientDialerForTest(dialer)
+	svc := OpenAIGatewayService{cfg: cfg, openaiWSPool: pool, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), cache: &stubGatewayCache{}, toolCorrector: NewCodexToolCorrector(), httpUpstream: &httpUpstreamRecorder{}}
+	account := bridgeOpsAccount("chat_responses")
+	account.Extra["responses_websockets_v2_enabled"] = true
+	result, err := svc.Forward(ctx, c, account, []byte(body))
+	require.NoError(t, err)
+	require.True(t, result.OpenAIWSMode)
+	require.Equal(t, len(conns), dialer.DialCount())
+	require.True(t, rec.ResponseCompleted())
+	require.False(t, rec.ResponseReadErr())
+	rec.AddBytes("resp_downstream", int64(writer.Body.Len()), "complete")
+	rec.Finalize(monitoring.FinalizeInput{Status: 200})
+	require.Equal(t, "complete", *sink.sample.BytesRespUpstreamStatus)
+	require.EqualValues(t, len(conns), *sink.sample.AttemptCount)
+	require.Equal(t, 1.0, testutil.ToFloat64(metrics.Coverage.WithLabelValues("bytes")))
+	return sink.sample
+}
+
+func TestOpenAIWSV2ReadErrorThenReplaySuccess(t *testing.T) {
+	sample := observeWSForward(t, false, &unexpectedEOFWSConn{}, &openAIWSCaptureConn{events: [][]byte{
+		[]byte(`{"type":"response.output_text.delta","delta":"ok"}`),
+		[]byte(`{"type":"response.completed","response":` + responsesOpsJSON + `}`),
+	}})
+	require.Equal(t, "success", *sample.Result)
+	require.Equal(t, 1, *sample.FailedAttempts)
+}
+
+func TestOpenAIWSV2PrewarmWireBytes(t *testing.T) {
+	const prewarm = `{"type":"response.completed","response":{"id":"resp_warm","output":[]}}`
+	const terminal = `{"type":"response.completed","response":` + responsesOpsJSON + `}`
+	wire := make(chan []byte, 2)
+	release := make(chan struct{})
+	defer close(release)
+	conn := dialInMemoryOpsWebSocket(t, func(conn *coderws.Conn, r *http.Request) {
+		for _, event := range []string{prewarm, terminal} {
+			_, message, err := conn.Read(r.Context())
+			if err != nil {
+				return
+			}
+			wire <- message
+			if err := conn.Write(r.Context(), coderws.MessageText, []byte(event)); err != nil {
+				return
+			}
+		}
+		<-release
+	})
+	sample := observeWSForward(t, true, &coderOpenAIWSClientConn{conn: conn})
+	first, second := <-wire, <-wire
+	require.Contains(t, string(first), `"generate":false`)
+	require.NotContains(t, string(second), `"generate":false`)
+	require.EqualValues(t, len(first)+len(second), *sample.BytesUpReqTotal)
+	require.EqualValues(t, len(prewarm)+len(terminal), *sample.BytesRespUpstream)
+}
+
+func TestOpenAIWSHTTPBridgeRetryRetainsTurn(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics, err := monitoring.NewOpsMetrics(reg)
+	require.NoError(t, err)
+	eligible := prometheus.NewCounter(prometheus.CounterOpts{Name: "ws_eligible"})
+	samples := make(wsTurnSampleChannel, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	session := monitoring.WithOpsRecorderDependencies(ctx, nil, nil, samples)
+	session = monitoring.WithOpsWSEligibleTurnCounter(session, eligible)
+	session = monitoring.WithOpsTurnFactory(session, metrics, "/v1/responses")
+	tracker := NewOpenAIWSTurnTracker(session)
+	session = WithOpenAIWSTurnTracker(session, tracker)
+	first := passthroughLifecycleAccount()
+	first.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeHTTPBridge
+	second := *first
+	second.ID++
+	second.Name = "second"
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), nil)
+	svc.httpUpstream = &forwardOpsUpstream{responses: func(call int) *http.Response {
+		if call == 1 {
+			return &http.Response{StatusCode: 502, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"Bad gateway"}}`))}
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(responsesOpsSSE))}
+	}}
+	done := make(chan error, 1)
+	conn := dialInMemoryOpsWebSocket(t, func(conn *coderws.Conn, r *http.Request) {
+		_, body, err := conn.Read(ctx)
+		if err != nil {
+			done <- err
+			return
+		}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = r.WithContext(session)
+		_, initial := tracker.EnsureTurn(c, 1, "gpt-4o", len(body))
+		err = svc.ProxyResponsesWebSocketFromClient(session, c, conn, first, "sk-test", body, nil)
+		if !tracker.IsRetryableFailover(err) {
+			done <- fmt.Errorf("expected account failover, got %v", err)
+			return
+		}
+		_, active := tracker.ActiveRecorder()
+		if active != initial {
+			done <- fmt.Errorf("turn recorder changed on failover")
+			return
+		}
+		active.MarkSwitch()
+		done <- svc.ProxyResponsesWebSocketFromClient(session, c, conn, &second, "sk-test", body, nil)
+	})
+	require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)))
+	for {
+		_, msg, err := conn.Read(ctx)
+		require.NoError(t, err)
+		if strings.Contains(string(msg), "response.completed") {
+			break
+		}
+	}
+	require.NoError(t, conn.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Len(t, samples, 1)
+	sample := <-samples
+	require.Equal(t, "success", *sample.Result)
+	require.Equal(t, 2, *sample.AttemptCount)
+	require.Equal(t, second.ID, *sample.AccountID)
+	require.Equal(t, 1.0, testutil.ToFloat64(eligible))
+	all := forwardOpsGather(t, reg)
+	require.Equal(t, 1.0, forwardOpsCounter(all, "sub2api_gateway_requests_total"))
+	require.Equal(t, 1.0, forwardOpsCounter(all, "sub2api_account_switches_total"))
+	attempts := all["sub2api_attempts_total"]
+	require.Len(t, attempts, 1)
+	require.Equal(t, "retried_success", attempts[0].labels["outcome"])
+	require.Equal(t, 1.0, attempts[0].counter)
+}
+
+func TestOpenAIWSTurnEligibilityWithRecordingDisabled(t *testing.T) {
+	eligible := prometheus.NewCounter(prometheus.CounterOpts{Name: "ws_eligible"})
+	tracker := NewOpenAIWSTurnTracker(monitoring.WithOpsWSEligibleTurnCounter(context.Background(), eligible))
+	require.Zero(t, testutil.ToFloat64(eligible))
+	for turn := 1; turn <= 2; turn++ {
+		for range 2 {
+			_, rec := tracker.EnsureTurn(nil, turn, "gpt-4o", 10)
+			require.Nil(t, rec)
+		}
+		tracker.FinalizeTurn(nil, 200)
+		require.EqualValues(t, turn, testutil.ToFloat64(eligible))
+	}
+}
+
+func TestOpenAIWSPassthroughFirstFramePolicyBlock(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics, err := monitoring.NewOpsMetrics(reg)
+	require.NoError(t, err)
+	sink := make(wsTurnSampleChannel, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	session := monitoring.WithOpsRecorderDependencies(ctx, nil, nil, sink)
+	session, rec := monitoring.BeginGatewayRequest(session, "/v1/responses", metrics)
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), nil)
+	svc.settingService = newOpenAIGatewayServiceWithSettings(t, &OpenAIFastPolicySettings{Rules: []OpenAIFastPolicyRule{{
+		ServiceTier: OpenAIFastTierPriority, Action: BetaPolicyActionBlock, Scope: BetaPolicyScopeAll,
+	}}}).settingService
+	done := make(chan error, 1)
+	conn := dialInMemoryOpsWebSocket(t, func(conn *coderws.Conn, r *http.Request) {
+		_, frame, err := conn.Read(ctx)
+		if err != nil {
+			done <- err
+			return
+		}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = r.WithContext(session)
+		done <- svc.ProxyResponsesWebSocketFromClient(session, c, conn, passthroughLifecycleAccount(), "sk-test", frame, nil)
+	})
+	require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-4o","input":"hi","service_tier":"priority"}`)))
+	_, _, err = conn.Read(ctx)
+	require.NoError(t, err)
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var blocked *OpenAIFastBlockedError
+	require.ErrorAs(t, err, &blocked)
+	require.Empty(t, sink, "the caller owns this recorder")
+	rec.Finalize(monitoring.FinalizeInput{Status: openAIWSTurnStatus(err, 0)})
+	sample := <-sink
+	require.Equal(t, "rejected", *sample.Result)
+	require.Equal(t, 403, *sample.HTTPStatus)
+	require.Zero(t, *sample.AttemptCount)
+	require.Zero(t, forwardOpsCounter(forwardOpsGather(t, reg), "sub2api_upstream_requests_total"))
 }

@@ -2,6 +2,7 @@ rule_files:
   - ../monitoring/prometheus/rules/slo.yml
   - ../monitoring/prometheus/rules/chain.yml
   - ../monitoring/prometheus/rules/infra.yml
+  - ../monitoring/prometheus/rules/ttft.yml
 evaluation_interval: 15s
 tests:
   - name: Optional node job absent or healthy
@@ -49,8 +50,12 @@ tests:
         values: '0+1x32'
       - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="healthy"}'
         values: '0+1x32'
+      - series: 'sub2api_ops_recorded_requests_total{transport="http",instance="healthy"}'
+        values: '0+1x32'
       - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="stalled"}'
         values: '0+0x19 1+1x12'
+      - series: 'sub2api_ops_recorded_requests_total{transport="http",instance="stalled"}'
+        values: '0+1x32'
     alert_rule_test:
       - eval_time: 4m
         alertname: Sub2apiInstrumentationStalled
@@ -60,6 +65,84 @@ tests:
               summary: Sub2apiInstrumentationStalled
               description: '实例 stalled：Sub2apiInstrumentationStalled；请结合 V2 看板与样本核实。'
       - eval_time: 7m
+        alertname: Sub2apiInstrumentationStalled
+        exp_alerts: []
+
+  - name: Mixed traffic with stalled HTTP and healthy WS turns
+    interval: 15s
+    input_series:
+      - series: 'sub2api_ops_eligible_requests_total{instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_ops_ws_eligible_turns_total{instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_ops_recorded_requests_total{transport="http",instance="a"}'
+        values: '0+0x16'
+      - series: 'sub2api_ops_recorded_requests_total{transport="ws",instance="a"}'
+        values: '0+1x16'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Sub2apiInstrumentationStalled
+        exp_alerts:
+          - exp_labels: {instance: a, severity: critical}
+            exp_annotations:
+              summary: Sub2apiInstrumentationStalled
+              description: '实例 a：Sub2apiInstrumentationStalled；请结合 V2 看板与样本核实。'
+
+  - name: Mixed traffic with healthy HTTP and stalled WS turns
+    interval: 15s
+    input_series:
+      - series: 'sub2api_ops_eligible_requests_total{instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_ops_ws_eligible_turns_total{instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_ops_recorded_requests_total{transport="http",instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_ops_recorded_requests_total{transport="ws",instance="a"}'
+        values: '0+0x16'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Sub2apiInstrumentationStalled
+        exp_alerts:
+          - exp_labels: {instance: a, severity: critical}
+            exp_annotations:
+              summary: Sub2apiInstrumentationStalled
+              description: '实例 a：Sub2apiInstrumentationStalled；请结合 V2 看板与样本核实。'
+
+  - name: Mixed traffic with healthy HTTP and WS turns
+    interval: 15s
+    input_series:
+      - series: 'sub2api_ops_eligible_requests_total{instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_ops_ws_eligible_turns_total{instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="a"}'
+        values: '0+2x16'
+      - series: 'sub2api_ops_recorded_requests_total{transport="http",instance="a"}'
+        values: '0+1x16'
+      - series: 'sub2api_ops_recorded_requests_total{transport="ws",instance="a"}'
+        values: '0+1x16'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Sub2apiInstrumentationStalled
+        exp_alerts: []
+
+  - name: WS-only 101 handshakes with zero eligible turns
+    interval: 15s
+    input_series:
+      - series: 'sub2api_ops_eligible_requests_total{instance="a"}'
+        values: '0+0x16'
+      - series: 'sub2api_ops_ws_eligible_turns_total{instance="a"}'
+        values: '0+0x16'
+      - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="a"}'
+        values: '0+0x16'
+      - series: 'sub2api_http_requests_total{method="GET",status_code="101",instance="a"}'
+        values: '0+1x16'
+    alert_rule_test:
+      - eval_time: 4m
         alertname: Sub2apiInstrumentationStalled
         exp_alerts: []
 
@@ -78,8 +161,16 @@ tests:
         values: '0+10x60'
       - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="mixed"}'
         values: '0+10x60'
+      - series: 'sub2api_ops_recorded_requests_total{transport="http",instance="mixed"}'
+        values: '0+10x60'
       - series: 'sub2api_metric_coverage_ratio{kind="account",instance="mixed"}'
         values: '0.95+0x60'
+      - series: 'sub2api_metric_coverage_ratio{kind="request",instance="mixed"}'
+        values: '0.98+0x60'
+      - series: 'sub2api_metric_coverage_ratio{kind="bytes",instance="mixed"}'
+        values: '0.98+0x60'
+      - series: 'sub2api_metric_coverage_ratio{kind="body_bytes",instance="mixed"}'
+        values: '0.98+0x60'
       - series: 'sub2api_gateway_requests_total{result="success",failure_reason=""}'
         values: '0+10x60'
       - series: 'sub2api_gateway_requests_total{result="gateway_error",failure_reason="unknown"}'
@@ -101,12 +192,23 @@ tests:
         alertname: Sub2apiMetricCoverageLow
         exp_alerts: []
       - eval_time: 60m
+        alertname: Sub2apiAccountCoverageLow
+        exp_alerts: []
+      - eval_time: 60m
         alertname: Sub2apiUnknownFailureHigh
         exp_alerts: []
 
   - name: R2 explicit 4xx failure reasons do not trigger Sub2apiUnknownFailureHigh
     interval: 1m
     input_series:
+      - series: 'sub2api_ops_eligible_requests_total{instance="a"}'
+        values: '0+10x60'
+      - series: 'sub2api_request_phase_seconds_count{phase="finish",instance="a"}'
+        values: '0+10x60'
+      - series: 'sub2api_ops_recorded_requests_total{transport="http",instance="a"}'
+        values: '0+10x60'
+      - series: 'sub2api_metric_coverage_ratio{kind="request",instance="a"}'
+        values: '1+0x60'
       - series: 'sub2api_gateway_requests_total{result="rejected",failure_reason="client_bad_request"}'
         values: '0+1x60'
       - series: 'sub2api_gateway_requests_total{result="rejected",failure_reason="client_auth_failed"}'
@@ -131,6 +233,12 @@ tests:
         exp_alerts: []
       - eval_time: 60m
         alertname: Sub2apiGatewaySelfError
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: Sub2apiInstrumentationStalled
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: Sub2apiMetricCoverageLow
         exp_alerts: []
 
   - name: Auth-stage 499 spike triggers Sub2apiClientAbortSpike without sub2api_client_abort_total

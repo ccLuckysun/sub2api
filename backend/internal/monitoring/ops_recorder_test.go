@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
@@ -149,7 +150,7 @@ type expectedRecorder struct {
 func normalExpected() expectedRecorder {
 	return expectedRecorder{
 		result: "success", outcome: "first_success", phases: [6]int64{10, 5, 5, 30, 50, 10}, total: 110, headers: 50,
-		attempts: []expectedAttempt{{"accounta", "success", "", 50}}, bytes: [5]int64{10, 12, 20, 30, 25}, bodyN: 10, coverage: CoverageSample{true, true, true, true},
+		attempts: []expectedAttempt{{"accounta", "success", "", 50}}, bytes: [5]int64{10, 12, 20, 30, 25}, bodyN: 10, coverage: CoverageSample{Request: true, Account: true, Bytes: true, User: true, BodyBytes: true},
 	}
 }
 func assertRecorderSettlement(t *testing.T, h *recorderHarness, w expectedRecorder) {
@@ -158,7 +159,7 @@ func assertRecorderSettlement(t *testing.T, h *recorderHarness, w expectedRecord
 	phases := []string{"body_read", "wait", "gateway", "upstream", "response", "finish"}
 	total := 0.0
 	for i, phase := range phases {
-		m := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"phase": phase})
+		m := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"endpoint_class": "responses", "phase": phase})
 		require.EqualValues(t, 1, m.count, phase)
 		require.InDelta(t, float64(w.phases[i])/1000, m.sum, 1e-9, phase)
 		require.GreaterOrEqual(t, m.sum, 0.0)
@@ -169,7 +170,7 @@ func assertRecorderSettlement(t *testing.T, h *recorderHarness, w expectedRecord
 		require.Len(t, all["sub2api_request_phase_seconds"], 6)
 	} else {
 		require.Len(t, all["sub2api_request_phase_seconds"], 7)
-		m := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"phase": "headers_end"})
+		m := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"endpoint_class": "responses", "phase": "headers_end"})
 		require.EqualValues(t, 1, m.count)
 		require.InDelta(t, float64(w.headers)/1000, m.sum, 1e-9)
 	}
@@ -212,7 +213,7 @@ func assertRecorderSettlement(t *testing.T, h *recorderHarness, w expectedRecord
 	}
 	require.Len(t, all["sub2api_upstream_ttft_seconds"], len(ttfts))
 	for account, want := range ttfts {
-		m := metricWithLabels(t, all, "sub2api_upstream_ttft_seconds", map[string]string{"account": account})
+		m := metricWithLabels(t, all, "sub2api_upstream_ttft_seconds", map[string]string{"endpoint_class": "responses", "account": account})
 		require.EqualValues(t, want[0], m.count)
 		require.InDelta(t, want[1], m.sum, 1e-9)
 	}
@@ -238,6 +239,9 @@ func assertRecorderSettlement(t *testing.T, h *recorderHarness, w expectedRecord
 	}
 	// Coherent M-9 sample: one denominator, with all numerators from this request.
 	want := coverageCounts{entry: 1}
+	if w.coverage.BodyBytes {
+		want.bodyBytes = 1
+	}
 	if w.coverage.Request {
 		want.request = 1
 	}
@@ -250,7 +254,7 @@ func assertRecorderSettlement(t *testing.T, h *recorderHarness, w expectedRecord
 	if w.coverage.User {
 		want.user = 1
 	}
-	require.Equal(t, want, h.coverage.counts)
+	require.Equal(t, want, h.coverage.buckets[0], "settlement belongs to the request's entry second")
 }
 
 func TestOpsRecorderSettlementMatrix(t *testing.T) {
@@ -399,12 +403,12 @@ func TestOpsRecorderSettlementMatrix(t *testing.T) {
 	w.reason = "unknown"
 	w.abort = ""
 	cases = append(cases, testCase{"unexpected_EOF_not_abort", func(h *recorderHarness) { h.clock.at(10); h.r.MarkBodyRead(3, 999, "partial") }, FinalizeInput{Status: 200}, w})
-	w = expectedRecorder{result: "rejected", reason: "gateway_ratelimit", outcome: "all_failed", phases: [6]int64{0, 0, 120, 0, 0, 0}, total: 120, headers: -1, bodyN: -1, coverage: CoverageSample{Request: true, User: true}}
+	w = expectedRecorder{result: "rejected", reason: "gateway_ratelimit", outcome: "all_failed", phases: [6]int64{0, 0, 120, 0, 0, 0}, total: 120, headers: -1, bodyN: -1, coverage: CoverageSample{Request: true, User: true, BodyBytes: true}}
 	cases = append(cases, testCase{"zero_attempt_rejection", func(h *recorderHarness) { h.r.AddWait(time.Second) }, FinalizeInput{Status: 429}, w})
 	w.result = "gateway_error"
 	w.reason = "gateway_panic"
 	cases = append(cases, testCase{"panic_before_body", func(h *recorderHarness) {}, FinalizeInput{Status: 500, Panic: true}, w})
-	w = expectedRecorder{result: "gateway_error", reason: "gateway_db", outcome: "all_failed", phases: [6]int64{10, 5, 35, 0, 0, 0}, total: 50, headers: -1, bodyN: 10, bytes: [5]int64{10, 12, 0, 0, 0}, coverage: CoverageSample{Request: true, User: true}}
+	w = expectedRecorder{result: "gateway_error", reason: "gateway_db", outcome: "all_failed", phases: [6]int64{10, 5, 35, 0, 0, 0}, total: 50, headers: -1, bodyN: 10, bytes: [5]int64{10, 12, 0, 0, 0}, coverage: CoverageSample{Request: true, User: true, BodyBytes: true}}
 	cases = append(cases, testCase{"body_complete_failure_before_send", func(h *recorderHarness) {
 		h.body()
 		h.clock.at(50)
@@ -575,8 +579,8 @@ func TestOpsRecorderSettlementMatrix(t *testing.T) {
 		h.end(a, "success", "", FailureEvidence{}, true)
 	}, FinalizeInput{Status: 200}, w})
 
-	w = expectedRecorder{result: "success", outcome: "first_success", phases: [6]int64{0, 0, 120, 0, 0, 0}, total: 120, headers: -1, bodyN: -1, coverage: CoverageSample{Request: true, User: true}}
-	cases = append(cases, testCase{"zero_attempt_local_success", func(h *recorderHarness) {}, FinalizeInput{Status: 200}, w})
+	w = expectedRecorder{result: "success", outcome: "first_success", phases: [6]int64{0, 0, 120, 0, 0, 0}, total: 120, headers: -1, bodyN: -1, coverage: CoverageSample{Request: true, User: true, BodyBytes: true}}
+	cases = append(cases, testCase{"zero_attempt_local_success", func(h *recorderHarness) {}, FinalizeInput{Status: 200, BodyAbsent: true}, w})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRecorderHarness(t)
@@ -757,12 +761,12 @@ func TestOpsRecorderCoverageAndLabelBoundaries(t *testing.T) {
 	all := readRecorderMetrics(t, h.registry)
 	require.EqualValues(t, 1, all["sub2api_request_body_bytes"][0].count)
 	require.Equal(t, 0.0, all["sub2api_request_body_bytes"][0].sum)
-	require.Equal(t, "chat", all["sub2api_request_body_bytes"][0].labels["endpoint_class"])
+	require.Equal(t, "other", all["sub2api_request_body_bytes"][0].labels["endpoint_class"])
 	require.Equal(t, "other", all["sub2api_model_requests_total"][0].labels["model_class"])
 	require.Equal(t, "unknown", all["sub2api_upstream_requests_total"][0].labels["account"])
 	require.Len(t, all["sub2api_transfer_bytes_total"], 4)
 	require.Empty(t, all["sub2api_client_abort_total"])
-	require.Equal(t, coverageCounts{entry: 1, request: 1}, h.coverage.counts)
+	require.Equal(t, coverageCounts{entry: 1, request: 1, bodyBytes: 1}, h.coverage.buckets[h.coverage.current])
 	// Declaration never substitutes for an actual zero-byte read.
 	require.Equal(t, int64(9999), h.r.declared)
 	h.clock.at(60000)
@@ -776,6 +780,11 @@ func TestOpsRecorderCoverageAndLabelBoundaries(t *testing.T) {
 
 func TestOpsRecorderNilAndDisabled(t *testing.T) {
 	var r *OpsRecorder
+	require.Nil(t, r.BeginResponse(nil))
+	r.MarkFirstContentToken()
+	r.MarkResponseComplete()
+	r.MarkResponseReadError()
+	require.False(t, r.ResponseCompleted())
 	r.AttachMeta(OpsRequestMeta{})
 	r.MarkBodyRead(1, 1, "complete")
 	r.AddWait(time.Second)
@@ -873,7 +882,7 @@ func TestOpsRecorderConcurrentFinishCutoff(t *testing.T) {
 	}
 	wg.Wait()
 	all := readRecorderMetrics(t, h.registry)
-	finish := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"phase": "finish"})
+	finish := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"endpoint_class": "responses", "phase": "finish"})
 	require.EqualValues(t, 1, finish.count)
 	require.Contains(t, []float64{0, .01}, finish.sum, "linearizable cutoff includes only finish events that won the mutex before Finalize")
 	require.Equal(t, 1.0, counters(all["sub2api_gateway_requests_total"]))
@@ -915,34 +924,53 @@ func TestOpsRecorderObservationBoundaries(t *testing.T) {
 	assertRecorderSettlement(t, h, normalExpected())
 }
 
+func TestOpsRecorderFirstContentTokenClampedToTotalAfterReadError(t *testing.T) {
+	h := newRecorderHarness(t)
+	h.r.windowMax = NewOpsWindowMax(h.m, h.clock.now)
+	var sample OpsSample
+	h.r.sampleSink = sampleSinkFunc(func(s OpsSample) bool {
+		sample = s
+		return true
+	})
+	h.body()
+	a := h.send()
+	h.response(a, 200, false)
+	h.clock.at(100)
+	a.NoteFirstByte()
+	a.BodyDone(errors.New("upstream read failed"))
+	h.clock.at(105)
+	h.r.MarkFirstContentToken()
+	h.clock.at(110)
+	h.r.Finalize(FinalizeInput{Status: 502})
+
+	all := readRecorderMetrics(t, h.registry)
+	labels := map[string]string{"endpoint_class": "responses"}
+	total := metricWithLabels(t, all, "sub2api_gateway_request_duration_seconds", labels)
+	token := metricWithLabels(t, all, "sub2api_first_content_token_seconds", labels)
+	require.EqualValues(t, 1, total.count)
+	require.EqualValues(t, 1, token.count)
+	require.Equal(t, 0.1, total.sum)
+	require.Equal(t, total.sum, token.sum)
+	require.Equal(t, total.sum, metricWithLabels(t, all, "sub2api_first_content_token_max_seconds", labels).gauge)
+	require.NotNil(t, sample.TotalMs)
+	require.NotNil(t, sample.FirstContentTokenMs)
+	require.Equal(t, 100, *sample.TotalMs)
+	require.Equal(t, *sample.TotalMs, *sample.FirstContentTokenMs)
+}
+
 func TestOpsRecorderEntryCoverageBeforeFinalize(t *testing.T) {
 	h := newRecorderHarness(t)
-	require.Equal(t, coverageCounts{entry: 1}, h.coverage.counts, "Begin increments entry immediately")
-	h.clock.at(60000)
+	require.Equal(t, coverageCounts{inflight: 1}, h.coverage.buckets[0])
+	h.clock.at(200000)
 	h.coverage.Flush()
-	all := readRecorderMetrics(t, h.registry)
-	for _, kind := range []string{"request", "account", "bytes", "user"} {
-		require.Equal(t, 0.0, metricWithLabels(t, all, "sub2api_metric_coverage_ratio", map[string]string{"kind": kind}).gauge, "unfinalized request is a real denominator")
+	requestRatio := func() float64 {
+		all := readRecorderMetrics(t, h.registry)
+		return metricWithLabels(t, all, "sub2api_metric_coverage_ratio", map[string]string{"kind": "request"}).gauge
 	}
-	h.clock.at(60010)
+	require.Equal(t, -1.0, requestRatio())
 	h.r.Finalize(FinalizeInput{Status: 200})
-	require.Equal(t, coverageCounts{}, h.coverage.counts, "late completion does not create a new entry or numerator in completion minute")
-	require.Equal(t, coverageCounts{entry: 1, request: 1, user: 1}, h.coverage.previous)
-	all = readRecorderMetrics(t, h.registry)
-	require.Equal(t, 1.0, metricWithLabels(t, all, "sub2api_metric_coverage_ratio", map[string]string{"kind": "request"}).gauge, "late completion revises published entry-minute ratio")
-	h.clock.at(120000)
-	h.coverage.Flush()
-	all = readRecorderMetrics(t, h.registry)
-	require.Equal(t, -1.0, metricWithLabels(t, all, "sub2api_metric_coverage_ratio", map[string]string{"kind": "request"}).gauge, "completion minute itself has no entries")
-
-	expired := newRecorderHarness(t)
-	expired.clock.at(120000)
-	expired.coverage.Flush()
-	expired.r.Finalize(FinalizeInput{Status: 200})
-	require.Equal(t, coverageCounts{}, expired.coverage.counts)
-	require.Equal(t, coverageCounts{}, expired.coverage.previous)
-	all = readRecorderMetrics(t, expired.registry)
-	require.Equal(t, -1.0, metricWithLabels(t, all, "sub2api_metric_coverage_ratio", map[string]string{"kind": "request"}).gauge, "expired completion cannot rewrite an unrelated minute")
+	require.Equal(t, 1.0, requestRatio())
+	require.Equal(t, coverageCounts{entry: 1, request: 1, user: 1}, h.coverage.buckets[0])
 }
 
 func TestOpsResponseHandleSurvivesLaterSent(t *testing.T) {
@@ -1034,7 +1062,7 @@ func TestOpsResponseHandleConcurrentEvents(t *testing.T) {
 	a.Done("success", "", FailureEvidence{})
 	h.r.Finalize(FinalizeInput{Status: 200})
 	all := readRecorderMetrics(t, h.registry)
-	ttft := metricWithLabels(t, all, "sub2api_upstream_ttft_seconds", map[string]string{"account": "accounta"})
+	ttft := metricWithLabels(t, all, "sub2api_upstream_ttft_seconds", map[string]string{"endpoint_class": "responses", "account": "accounta"})
 	require.EqualValues(t, 1, ttft.count)
 	require.InDelta(t, .06, ttft.sum, 1e-9)
 	require.Equal(t, 80*time.Millisecond, a.locked.bodyAt.Sub(h.r.entry))
@@ -1060,10 +1088,134 @@ func TestOpsAttemptFallbackDoesNotObserveTTFT(t *testing.T) {
 	require.Empty(t, all["sub2api_upstream_ttft_seconds"], "Finalize fallback never observes M-11 even with a locked first byte")
 	require.Equal(t, 1.0, metricWithLabels(t, all, "sub2api_upstream_requests_total", map[string]string{"account": "accounta", "result": "upstream_error", "failure_reason": "unknown"}).counter)
 	require.Equal(t, 1.0, metricWithLabels(t, all, "sub2api_model_requests_total", map[string]string{"model_class": "codex", "result": "upstream_error"}).counter)
-	headers := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"phase": "headers_end"})
+	headers := metricWithLabels(t, all, "sub2api_request_phase_seconds", map[string]string{"endpoint_class": "responses", "phase": "headers_end"})
 	require.EqualValues(t, 1, headers.count)
 	require.InDelta(t, .05, headers.sum, 1e-9, "M-1 is distinct from explicit-Done-only M-11")
 	a.Done("success", "", FailureEvidence{})
 	all = readRecorderMetrics(t, h.registry)
 	require.Empty(t, all["sub2api_upstream_ttft_seconds"], "late explicit Done cannot reopen a finalized attempt")
+}
+
+func TestBeginWSTurnRecorder(t *testing.T) {
+	h := newRecorderHarness(t)
+	session := WithOpsTurnFactory(nil, h.m, "/v1/responses")
+	session = WithOpsBaseMeta(session, OpsRequestMeta{RequestID: "handshake", HTTPMethod: "GET"})
+	session = WithOpsBaseMeta(session, OpsRequestMeta{UserID: 10, APIKeyID: 11, Endpoint: "/responses"})
+	require.Nil(t, RecorderFromContext(session))
+	ctx1, first, owned := BeginWSTurnRecorder(session, "/fallback")
+	require.True(t, owned)
+	require.Same(t, first, RecorderFromContext(ctx1))
+	first.MarkBodyRead(23, 23, "complete")
+	first.MarkFirstContentToken()
+	first.StartAttempt("account").Sent()
+	first.Finalize(FinalizeInput{Status: 200})
+	beforeSecond := time.Now()
+	ctx2, second, owned := BeginWSTurnRecorder(session, "/fallback")
+	require.True(t, owned)
+	require.Same(t, second, RecorderFromContext(ctx2))
+	require.NotSame(t, first, second)
+	require.False(t, second.entry.Before(beforeSecond))
+	require.True(t, second.firstSend.IsZero())
+	require.False(t, second.bodyMarked)
+	require.False(t, second.firstContentTokenMarked)
+	require.Empty(t, second.bytes)
+	require.Empty(t, second.attempts)
+	require.Equal(t, "/v1/responses", second.path)
+	require.Equal(t, OpsRequestMeta{RequestID: "handshake", HTTPMethod: "GET", UserID: 10, APIKeyID: 11, Endpoint: "/responses", EndpointClass: "responses"}, second.meta)
+	require.Equal(t, "GET", second.httpMethod)
+	second.Finalize(FinalizeInput{Status: 200})
+	require.Nil(t, RecorderFromContext(session))
+
+	externalCtx, external := BeginGatewayRequest(session, "/external", h.m)
+	borrowedCtx, borrowed, owned := BeginWSTurnRecorder(externalCtx, "/fallback")
+	require.False(t, owned)
+	require.Same(t, externalCtx, borrowedCtx)
+	require.Same(t, external, borrowed)
+	require.False(t, external.finalized)
+	external.Finalize(FinalizeInput{Status: 200})
+
+	_, fallback, owned := BeginWSTurnRecorder(WithOpsTurnFactory(nil, h.m, ""), "/fallback")
+	require.True(t, owned)
+	require.Equal(t, "/fallback", fallback.path)
+	fallback.Finalize(FinalizeInput{Status: 200})
+	_, disabled, owned := BeginWSTurnRecorder(nil, "/fallback")
+	require.False(t, owned)
+	require.Nil(t, disabled)
+}
+
+func TestOpsRecorderBeginResponseIsolatesReplayFromPriorReadError(t *testing.T) {
+	h := newRecorderHarness(t)
+	r := h.r
+	h.body()
+	attempt1 := r.StartAttempt("Account.A")
+	h1 := attempt1.Sent()
+	h1 = r.BeginResponse(h1)
+	r.AddBytes("resp_upstream", 10, "partial")
+	r.MarkResponseReadErrorFor(h1)
+	require.True(t, r.ResponseReadErr())
+	attempt1.Done("upstream_error", "upstream_read_timeout", FailureEvidence{})
+
+	attempt2 := r.StartAttempt("Account.A")
+	h2 := attempt2.Sent()
+	h2 = r.BeginResponse(h2)
+	r.AddBytes("resp_upstream", 20, "partial")
+	r.MarkResponseCompleteFor(h2)
+	attempt2.Done("success", "", FailureEvidence{})
+
+	require.True(t, r.ResponseCompleted())
+	require.False(t, r.ResponseReadErr())
+	require.False(t, r.ResponseCompletedFor(h1))
+	require.True(t, r.ResponseCompletedFor(h2))
+	require.Equal(t, byteObservation{30, "complete"}, r.bytes["resp_upstream"])
+	r.AddBytes("req_upstream", 12, "complete")
+	r.AddBytes("resp_downstream", 20, "complete")
+	r.Finalize(FinalizeInput{Status: 200})
+	require.Equal(t, 1.0, testutil.ToFloat64(h.m.Coverage.WithLabelValues("bytes")))
+}
+
+func TestOpsRecorderRecordedRequestsByTransport(t *testing.T) {
+	for _, transport := range []string{"http", "ws"} {
+		t.Run(transport, func(t *testing.T) {
+			m, err := NewOpsMetrics(prometheus.NewRegistry())
+			require.NoError(t, err)
+			var r *OpsRecorder
+			if transport == "http" {
+				_, r = BeginGatewayRequest(nil, "/v1/responses", m)
+			} else {
+				var owned bool
+				_, r, owned = BeginWSTurnRecorder(WithOpsTurnFactory(nil, m, "/v1/responses"), "")
+				require.True(t, owned)
+			}
+			r.Finalize(FinalizeInput{Status: 200})
+			r.Finalize(FinalizeInput{Status: 200})
+			for _, label := range []string{"http", "ws"} {
+				want := 0.0
+				if label == transport {
+					want = 1
+				}
+				require.Equal(t, want, testutil.ToFloat64(m.OpsRecordedRequests.WithLabelValues(label)))
+			}
+		})
+	}
+	m, err := NewOpsMetrics(prometheus.NewRegistry())
+	require.NoError(t, err)
+	_, r := BeginGatewayRequest(nil, "/v1/responses", m)
+	r.Finalize(FinalizeInput{Status: 101})
+	require.Zero(t, testutil.CollectAndCount(m.RequestPhase))
+	require.Zero(t, testutil.ToFloat64(m.OpsRecordedRequests.WithLabelValues("http")))
+	m.RequestPhase = nil
+	_, r = BeginGatewayRequest(nil, "/v1/responses", m)
+	r.Finalize(FinalizeInput{Status: 200})
+	require.Zero(t, testutil.ToFloat64(m.OpsRecordedRequests.WithLabelValues("http")))
+}
+
+func TestRecordOpsWSEligibleTurnIsolatesObservationFailure(t *testing.T) {
+	RecordOpsWSEligibleTurn(nil)
+	RecordOpsWSEligibleTurn(context.Background())
+	RecordOpsWSEligibleTurn(WithOpsWSEligibleTurnCounter(nil, nil))
+	// Calling the promoted Inc method panics because the embedded counter is nil.
+	counter := struct{ prometheus.Counter }{}
+	require.NotPanics(t, func() {
+		RecordOpsWSEligibleTurn(WithOpsWSEligibleTurnCounter(nil, counter))
+	})
 }

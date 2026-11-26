@@ -2,16 +2,22 @@ package monitoring
 
 import (
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
 )
 
 func exerciseOpsMetrics(m *OpsMetrics) {
-	m.RequestPhase.WithLabelValues("body_read").Observe(.02)
+	m.OpsRecordedRequests.WithLabelValues("http").Inc()
+	m.RequestPhase.WithLabelValues("body_read", "responses").Observe(.02)
 	m.TransferBytes.WithLabelValues("in_wire").Add(42)
 	m.RequestBody.WithLabelValues("responses").Observe(42)
 	m.UpstreamRequests.WithLabelValues("unknown", "success", "").Inc()
@@ -20,8 +26,12 @@ func exerciseOpsMetrics(m *OpsMetrics) {
 	m.AccountSwitches.Inc()
 	m.ClientAbort.WithLabelValues("body_read").Inc()
 	m.GatewayRequests.WithLabelValues("success", "").Inc()
-	m.UpstreamTTFT.WithLabelValues("unknown").Observe(.02)
-	m.GatewayRequestDuration.Observe(.15)
+	m.UpstreamTTFT.WithLabelValues("unknown", "responses").Observe(.02)
+	m.FirstContentToken.WithLabelValues("responses").Observe(.1)
+	m.RequestPhaseMax.WithLabelValues("body_read", "responses").Set(.02)
+	m.RequestBodyMax.WithLabelValues("responses").Set(42)
+	m.FirstContentTokenMax.WithLabelValues("responses").Set(.1)
+	m.GatewayRequestDuration.WithLabelValues("responses").Observe(.15)
 	m.WSActiveConnections.WithLabelValues("responses").Set(1)
 	m.WSConnectionsTotal.WithLabelValues("responses", "connected").Inc()
 	m.RecordAppState(AppStateSnapshot{
@@ -41,7 +51,7 @@ func TestOpsMetricContract(t *testing.T) {
 	exerciseOpsMetrics(m)
 	families, err := reg.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 19)
+	require.Len(t, families, 24)
 	duration := []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}
 	reqDuration := RequestDurationBuckets()
 	body := []float64{1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864, 268435456}
@@ -50,25 +60,30 @@ func TestOpsMetricContract(t *testing.T) {
 		labels  []string
 		buckets []float64
 	}{
-		"sub2api_request_phase_seconds":            {dto.MetricType_HISTOGRAM, []string{"phase"}, duration},
-		"sub2api_transfer_bytes_total":             {dto.MetricType_COUNTER, []string{"direction"}, nil},
-		"sub2api_request_body_bytes":               {dto.MetricType_HISTOGRAM, []string{"endpoint_class"}, body},
-		"sub2api_upstream_requests_total":          {dto.MetricType_COUNTER, []string{"account", "failure_reason", "result"}, nil},
-		"sub2api_model_requests_total":             {dto.MetricType_COUNTER, []string{"model_class", "result"}, nil},
-		"sub2api_attempts_total":                   {dto.MetricType_COUNTER, []string{"outcome"}, nil},
-		"sub2api_account_switches_total":           {dto.MetricType_COUNTER, nil, nil},
-		"sub2api_client_abort_total":               {dto.MetricType_COUNTER, []string{"stage"}, nil},
-		"sub2api_metric_coverage_ratio":            {dto.MetricType_GAUGE, []string{"kind"}, nil},
-		"sub2api_gateway_requests_total":           {dto.MetricType_COUNTER, []string{"failure_reason", "result"}, nil},
-		"sub2api_upstream_ttft_seconds":            {dto.MetricType_HISTOGRAM, []string{"account"}, duration},
-		"sub2api_gateway_request_duration_seconds": {dto.MetricType_HISTOGRAM, nil, reqDuration},
-		"sub2api_app_db_connections":               {dto.MetricType_GAUGE, []string{"state"}, nil},
-		"sub2api_app_redis_up":                     {dto.MetricType_GAUGE, nil, nil},
-		"sub2api_app_accounts_active":              {dto.MetricType_GAUGE, nil, nil},
+		"sub2api_request_phase_seconds":             {dto.MetricType_HISTOGRAM, []string{"endpoint_class", "phase"}, duration},
+		"sub2api_ops_recorded_requests_total":       {dto.MetricType_COUNTER, []string{"transport"}, nil},
+		"sub2api_transfer_bytes_total":              {dto.MetricType_COUNTER, []string{"direction"}, nil},
+		"sub2api_request_body_bytes":                {dto.MetricType_HISTOGRAM, []string{"endpoint_class"}, body},
+		"sub2api_upstream_requests_total":           {dto.MetricType_COUNTER, []string{"account", "failure_reason", "result"}, nil},
+		"sub2api_model_requests_total":              {dto.MetricType_COUNTER, []string{"model_class", "result"}, nil},
+		"sub2api_attempts_total":                    {dto.MetricType_COUNTER, []string{"outcome"}, nil},
+		"sub2api_account_switches_total":            {dto.MetricType_COUNTER, nil, nil},
+		"sub2api_client_abort_total":                {dto.MetricType_COUNTER, []string{"stage"}, nil},
+		"sub2api_metric_coverage_ratio":             {dto.MetricType_GAUGE, []string{"kind"}, nil},
+		"sub2api_gateway_requests_total":            {dto.MetricType_COUNTER, []string{"failure_reason", "result"}, nil},
+		"sub2api_upstream_ttft_seconds":             {dto.MetricType_HISTOGRAM, []string{"account", "endpoint_class"}, duration},
+		"sub2api_gateway_request_duration_seconds":  {dto.MetricType_HISTOGRAM, []string{"endpoint_class"}, reqDuration},
+		"sub2api_first_content_token_seconds":       {dto.MetricType_HISTOGRAM, []string{"endpoint_class"}, nil},
+		"sub2api_request_phase_max_seconds":         {dto.MetricType_GAUGE, []string{"endpoint_class", "phase"}, nil},
+		"sub2api_request_body_max_bytes":            {dto.MetricType_GAUGE, []string{"endpoint_class"}, nil},
+		"sub2api_first_content_token_max_seconds":   {dto.MetricType_GAUGE, []string{"endpoint_class"}, nil},
+		"sub2api_app_db_connections":                {dto.MetricType_GAUGE, []string{"state"}, nil},
+		"sub2api_app_redis_up":                      {dto.MetricType_GAUGE, nil, nil},
+		"sub2api_app_accounts_active":               {dto.MetricType_GAUGE, nil, nil},
 		"sub2api_app_accounts_concurrency_capacity": {dto.MetricType_GAUGE, nil, nil},
-		"sub2api_app_concurrency_queue_depth":      {dto.MetricType_GAUGE, nil, nil},
-		"sub2api_ws_active_connections":            {dto.MetricType_GAUGE, []string{"endpoint"}, nil},
-		"sub2api_ws_connections_total":             {dto.MetricType_COUNTER, []string{"endpoint", "outcome"}, nil},
+		"sub2api_app_concurrency_queue_depth":       {dto.MetricType_GAUGE, nil, nil},
+		"sub2api_ws_active_connections":             {dto.MetricType_GAUGE, []string{"endpoint"}, nil},
+		"sub2api_ws_connections_total":              {dto.MetricType_COUNTER, []string{"endpoint", "outcome"}, nil},
 	}
 	for _, family := range families {
 		spec, ok := specs[family.GetName()]
@@ -81,6 +96,8 @@ func TestOpsMetricContract(t *testing.T) {
 			}
 			require.Equal(t, spec.labels, labels, family.GetName())
 			if spec.kind == dto.MetricType_HISTOGRAM {
+				require.NotNil(t, metric.Histogram.Schema)
+				require.NotEmpty(t, metric.Histogram.PositiveSpan)
 				var boundaries []float64
 				for _, bucket := range metric.Histogram.Bucket {
 					boundaries = append(boundaries, bucket.GetUpperBound())
@@ -124,7 +141,7 @@ func TestOpsRegistrationIsolationAndErrors(t *testing.T) {
 	require.True(t, errors.As(err, &duplicate))
 	got, err := reg.Gather()
 	require.NoError(t, err)
-	require.Len(t, got, 19)
+	require.Len(t, got, 24)
 	got, err = empty.Gather()
 	require.NoError(t, err)
 	require.Empty(t, got)
@@ -140,4 +157,61 @@ func TestOpsRegistrationIsolationAndErrors(t *testing.T) {
 	require.True(t, partial.Unregister(existing))
 	_, err = NewOpsMetrics(partial)
 	require.NoError(t, err)
+}
+
+func TestOpsNativeHistogramScrape(t *testing.T) {
+	reg, baseline := NewRegistry()
+	m, err := NewOpsMetrics(reg)
+	require.NoError(t, err)
+	exerciseOpsMetrics(m)
+	baseline.RequestDuration.WithLabelValues("POST", "/v1/messages", "sse").Observe(.25)
+	handler := newMetricsHTTPHandler(reg).Handler
+	scrape := func(accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.Header.Set("Accept", accept)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		return w
+	}
+	want := map[string]int{
+		"sub2api_request_phase_seconds":            len(OpsDurationBuckets()),
+		"sub2api_gateway_request_duration_seconds": len(RequestDurationBuckets()),
+		"sub2api_upstream_ttft_seconds":            len(OpsDurationBuckets()),
+		"sub2api_request_body_bytes":               len(OpsBodyBuckets()),
+		RequestDurationName:                        len(RequestDurationBuckets()),
+		"sub2api_first_content_token_seconds":      0,
+	}
+	w := scrape("text/plain")
+	for name, finite := range want {
+		count := 0
+		for _, line := range strings.Split(w.Body.String(), "\n") {
+			// The text encoder synthesizes +Inf for every histogram.
+			if strings.HasPrefix(line, name+"_bucket{") && !strings.Contains(line, `le="+Inf"`) {
+				count++
+			}
+		}
+		require.Equal(t, finite, count, name)
+	}
+	w = scrape("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited")
+	require.Contains(t, w.Header().Get("Content-Type"), "application/vnd.google.protobuf")
+	decoder := expfmt.NewDecoder(w.Body, expfmt.ResponseFormat(w.Header()))
+	for {
+		family := &dto.MetricFamily{}
+		err := decoder.Decode(family)
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		name := family.GetName()
+		if finite, ok := want[name]; ok {
+			require.Len(t, family.Metric, 1)
+			h := family.Metric[0].GetHistogram()
+			require.NotNil(t, h.Schema, name)
+			require.NotEmpty(t, h.PositiveSpan, name)
+			require.Len(t, h.Bucket, finite, name)
+			delete(want, name)
+		}
+	}
+	require.Empty(t, want)
 }

@@ -893,6 +893,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	state.IncludeUsage = true
 
 	var usage OpenAIUsage
+	streamOps := newOpenAIStreamOps(nil, c)
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
@@ -955,6 +956,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	processDataLine := func(payload string) bool {
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
+		if !clientDisconnected {
+			streamOps.content(payload, "")
+		}
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -1135,6 +1139,11 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	finalizeStream := func() (*OpenAIForwardResult, error) {
+		defer func() {
+			if isOpenAIWSTerminalEvent(terminalEventType) {
+				streamOps.complete(clientDisconnected)
+			}
+		}()
 		if streamFailoverErr != nil {
 			if !openAIStreamClientOutputStarted(c, clientOutputStarted) {
 				return nil, streamFailoverErr
@@ -1230,7 +1239,12 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			)
 		}
 	}
-	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+	missingTerminalErr := func(sawDone bool) (*OpenAIForwardResult, error) {
+		// [DONE] ends upstream bytes even if the Responses terminal carrying
+		// the final usage is missing.
+		if sawDone {
+			streamOps.complete(clientDisconnected)
+		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
@@ -1258,7 +1272,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				continue
 			}
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
-				return missingTerminalErr()
+				return missingTerminalErr(true)
 			}
 			if processFrame(frame) {
 				return finalizeStream()
@@ -1273,13 +1287,13 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		if frame, ok := parser.Finish(); ok {
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
-				return missingTerminalErr()
+				return missingTerminalErr(true)
 			}
 			if processFrame(frame) {
 				return finalizeStream()
 			}
 		}
-		return missingTerminalErr()
+		return missingTerminalErr(false)
 	}
 
 	// With keepalive: goroutine + channel + select
@@ -1336,13 +1350,13 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if !ok {
 				if frame, ok := parser.Finish(); ok {
 					if strings.TrimSpace(frame.Data) == "[DONE]" {
-						return missingTerminalErr()
+						return missingTerminalErr(true)
 					}
 					if processFrame(frame) {
 						return finalizeStream()
 					}
 				}
-				return missingTerminalErr()
+				return missingTerminalErr(false)
 			}
 			if ev.err != nil {
 				openAIBridgeReadError(c, ev.err)
@@ -1358,7 +1372,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				continue
 			}
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
-				return missingTerminalErr()
+				return missingTerminalErr(true)
 			}
 			if processFrame(frame) {
 				return finalizeStream()

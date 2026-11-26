@@ -10,13 +10,13 @@
       "rules": [
         {
           "alert": "Sub2apiSlowFirstByteP95",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(sub2api_request_phase_seconds_bucket{phase=\"headers_end\"}[10m]))) > 3",
+          "expr": "histogram_quantile(0.95, sum by (instance, endpoint_class)(rate(sub2api_request_phase_seconds{phase=\"headers_end\"}[10m]))) > 3",
           "labels": {
             "severity": "warning"
           },
           "annotations": {
             "summary": "Sub2apiSlowFirstByteP95",
-            "description": "实例 {{ $labels.instance }}：Sub2apiSlowFirstByteP95；请结合 V2 看板与样本核实。"
+            "description": "实例 {{ $labels.instance }}：{{ $labels.endpoint_class }} 上游首字节 P95 = {{ $value | printf \"%.2f\" }}s (> 3s)；请结合 V2 看板与样本核实。"
           },
           "for": "10m"
         },
@@ -46,7 +46,7 @@
         },
         {
           "alert": "Sub2apiInstrumentationStalled",
-          "expr": "(sum by (instance) (increase(sub2api_ops_eligible_requests_total[3m])) > 0) unless on (instance) (sum by (instance) (increase(sub2api_request_phase_seconds_count[3m])) > 0)",
+          "expr": "((sum by (instance) (increase(sub2api_ops_eligible_requests_total[3m])) > 0) unless on (instance) ((sum by (instance) (increase(sub2api_request_phase_seconds_count[3m])) > 0) and on (instance) (sum by (instance) (increase(sub2api_ops_recorded_requests_total{transport=\"http\"}[3m])) > 0))) or ((sum by (instance) (increase(sub2api_ops_ws_eligible_turns_total[3m])) > 0) unless on (instance) ((sum by (instance) (increase(sub2api_request_phase_seconds_count[3m])) > 0) and on (instance) (sum by (instance) (increase(sub2api_ops_recorded_requests_total{transport=\"ws\"}[3m])) > 0)))",
           "labels": {
             "severity": "critical"
           },
@@ -58,13 +58,25 @@
         },
         {
           "alert": "Sub2apiMetricCoverageLow",
-          "expr": "sub2api_metric_coverage_ratio{kind=\"account\"} >= 0 and sub2api_metric_coverage_ratio{kind=\"account\"} < 0.8",
+          "expr": "sub2api_metric_coverage_ratio{kind=~\"request|bytes|body_bytes\"} >= 0 and sub2api_metric_coverage_ratio{kind=~\"request|bytes|body_bytes\"} < 0.95",
           "labels": {
             "severity": "warning"
           },
           "annotations": {
             "summary": "Sub2apiMetricCoverageLow",
-            "description": "实例 {{ $labels.instance }}：Sub2apiMetricCoverageLow；请结合 V2 看板与样本核实。"
+            "description": "实例 {{ $labels.instance }}：Sub2apiMetricCoverageLow ({{ $labels.kind }}={{ $value | printf \"%.3f\" }})；请结合 V2 看板与样本核实。"
+          },
+          "for": "15m"
+        },
+        {
+          "alert": "Sub2apiAccountCoverageLow",
+          "expr": "sub2api_metric_coverage_ratio{kind=\"account\"} >= 0 and sub2api_metric_coverage_ratio{kind=\"account\"} < 0.8",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Sub2apiAccountCoverageLow",
+            "description": "实例 {{ $labels.instance }}：Sub2apiAccountCoverageLow (account={{ $value | printf \"%.3f\" }})；请结合 V2 看板与样本核实。"
           },
           "for": "30m"
         },
@@ -82,7 +94,7 @@
         },
         {
           "alert": "Sub2apiDownstreamShortfall",
-          "expr": "(sum(rate(sub2api_transfer_bytes_total{direction=\"resp_upstream\"}[10m])) - sum(rate(sub2api_transfer_bytes_total{direction=\"resp_downstream\"}[10m]))) / clamp_min(sum(rate(sub2api_transfer_bytes_total{direction=\"resp_upstream\"}[10m])),1) > 0.2",
+          "expr": "(sum by (instance)(rate(sub2api_transfer_bytes_total{direction=\"resp_upstream\"}[10m])) - sum by (instance)(rate(sub2api_transfer_bytes_total{direction=\"resp_downstream\"}[10m]))) / clamp_min(sum by (instance)(rate(sub2api_transfer_bytes_total{direction=\"resp_upstream\"}[10m])), 1) > 0.2 and on (instance) ((sum by (instance)(rate(sub2api_transfer_bytes_total{direction=\"resp_upstream\"}[10m])) > 10240) unless on (instance) ((sum by (instance)(rate(sub2api_gateway_requests_total{result=\"client_abort\"}[10m])) / clamp_min(sum by (instance)(rate(sub2api_gateway_requests_total[10m])), 1e-9)) > 0.15))",
           "labels": {
             "severity": "warning"
           },
@@ -103,6 +115,30 @@
             "description": "实例 {{ $labels.instance }}：Sub2apiUnknownFailureHigh；请结合 V2 看板与样本核实。"
           },
           "for": "30m"
+        },
+        {
+          "alert": "Sub2apiExtremeLatencyTailHigh",
+          "expr": "histogram_fraction(300, +Inf, sum by (instance, phase)(rate(sub2api_request_phase_seconds{phase!=\"headers_end\"}[15m]))) > 0.01 and sum by (instance, phase)(histogram_count(increase(sub2api_request_phase_seconds{phase!=\"headers_end\"}[15m]))) >= 20",
+          "labels": {
+            "severity": "info"
+          },
+          "annotations": {
+            "summary": "Sub2apiExtremeLatencyTailHigh",
+            "description": "实例 {{ $labels.instance }}：phase={{ $labels.phase }} 超 300s 长尾占比 {{ $value | printf \"%.3f\" }} (>1%)；请结合 V2 看板与样本核实。"
+          },
+          "for": "15m"
+        },
+        {
+          "alert": "Sub2apiNativeHistogramBucketLimitHit",
+          "expr": "increase(prometheus_target_scrapes_exceeded_native_histogram_bucket_limit_total{job=\"prometheus\"}[15m]) > 0",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Sub2apiNativeHistogramBucketLimitHit",
+            "description": "Prometheus 实例 {{ $labels.instance }} 因原生直方图超出桶数限制而拒绝了抓取。此计数涵盖所有抓取目标，请检查目标及其 native_histogram_bucket_limit 配置。"
+          },
+          "for": "5m"
         }
       ]
     }

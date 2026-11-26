@@ -538,9 +538,16 @@ func p0AssertMetrics(t *testing.T, all map[string]*dto.MetricFamily, samples []m
 	for direction, n := range wantBytes {
 		assert.Zero(t, n, "M2 missing nonzero direction %s", direction)
 	}
+	require.Len(t, samples, 1, "immutable Finalize sample")
+	require.NotNil(t, samples[0].Endpoint)
+	endpoint := monitoring.EndpointClass(*samples[0].Endpoint)
+	duration := all["sub2api_gateway_request_duration_seconds"].GetMetric()
+	require.Len(t, duration, 1)
+	assert.Equal(t, endpoint, p0Label(duration[0], "endpoint_class"))
 	var total float64
 	var phases int
 	for _, metric := range all["sub2api_request_phase_seconds"].GetMetric() {
+		assert.Equal(t, endpoint, p0Label(metric, "endpoint_class"))
 		if p0Label(metric, "phase") == "headers_end" {
 			continue
 		}
@@ -550,11 +557,11 @@ func p0AssertMetrics(t *testing.T, all map[string]*dto.MetricFamily, samples []m
 		total += metric.GetHistogram().GetSampleSum()
 	}
 	assert.Equal(t, 6, phases, "M1 six exclusive phases")
-	require.Len(t, samples, 1, "immutable Finalize sample")
 	// Samples round duration to integer milliseconds; the histogram retains seconds.
 	assert.InDelta(t, float64(*samples[0].TotalMs), total*1000, 1.01, "M1 closure excludes headers_end")
 	var ttft uint64
 	for _, metric := range all["sub2api_upstream_ttft_seconds"].GetMetric() {
+		assert.Equal(t, endpoint, p0Label(metric, "endpoint_class"))
 		ttft += metric.GetHistogram().GetSampleCount()
 	}
 	wantTTFT := uint64(1)

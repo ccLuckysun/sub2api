@@ -70,6 +70,7 @@ prepare_compose_helper() {
         monitoring/render-prometheus-config.sh monitoring/prometheus.yml.tmpl \
         monitoring/prometheus/rules/slo.yml monitoring/prometheus/rules/chain.yml \
         monitoring/prometheus/rules/infra.yml \
+        monitoring/prometheus/rules/ttft.yml \
         monitoring/alertmanager/alertmanager.yml.tmpl \
         monitoring/alertmanager/templates/email.tmpl \
         monitoring/backup/snapshot.sh monitoring/backup/crontab.example \

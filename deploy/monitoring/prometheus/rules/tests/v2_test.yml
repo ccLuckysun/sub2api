@@ -2,7 +2,8 @@
   "rule_files": [
     "../slo.yml",
     "../chain.yml",
-    "../infra.yml"
+    "../infra.yml",
+    "../ttft.yml"
   ],
   "evaluation_interval": "15s",
   "tests": [
@@ -81,16 +82,8 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "sub2api_request_phase_seconds_bucket{phase=\"headers_end\",le=\"1\"}",
-          "values": "0+0x60 0+0x60"
-        },
-        {
-          "series": "sub2api_request_phase_seconds_bucket{phase=\"headers_end\",le=\"10\"}",
-          "values": "0+100x60 6000+0x60"
-        },
-        {
-          "series": "sub2api_request_phase_seconds_bucket{phase=\"headers_end\",le=\"+Inf\"}",
-          "values": "0+100x60 6000+0x60"
+          "series": "sub2api_request_phase_seconds{phase=\"headers_end\",instance=\"a\",endpoint_class=\"responses\"}",
+          "values": "{{schema:0 count:0 sum:0}}+{{schema:0 count:100 sum:600 offset:3 buckets:[100]}}x60 {{schema:0 count:6000 sum:36000 offset:3 buckets:[6000]}}+{{schema:0 count:100 sum:150 offset:1 buckets:[100]}}x60"
         }
       ],
       "alert_rule_test": [
@@ -100,11 +93,13 @@
           "exp_alerts": [
             {
               "exp_labels": {
+                "instance": "a",
+                "endpoint_class": "responses",
                 "severity": "warning"
               },
               "exp_annotations": {
                 "summary": "Sub2apiSlowFirstByteP95",
-                "description": "实例 ：Sub2apiSlowFirstByteP95；请结合 V2 看板与样本核实。"
+                "description": "实例 a：responses 上游首字节 P95 = 7.73s (> 3s)；请结合 V2 看板与样本核实。"
               }
             }
           ]
@@ -113,6 +108,86 @@
           "eval_time": "110m",
           "alertname": "Sub2apiSlowFirstByteP95",
           "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "TTFT recording rules report endpoint quantiles in seconds",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "sub2api_request_phase_seconds{instance=\"a\",endpoint_class=\"responses\",phase=\"headers_end\"}",
+          "values": "{{schema:0 count:0 sum:0}}+{{schema:0 count:100 sum:600 offset:3 buckets:[100]}}x60"
+        },
+        {
+          "series": "sub2api_first_content_token_seconds{instance=\"a\",endpoint_class=\"responses\"}",
+          "values": "{{schema:0 count:0 sum:0}}+{{schema:0 count:100 sum:300 offset:2 buckets:[100]}}x60"
+        },
+        {
+          "series": "sub2api_request_phase_seconds{instance=\"a\",endpoint_class=\"responses\",phase=\"response\"}",
+          "values": "{{schema:0 count:0 sum:0}}+{{schema:0 count:100 sum:150 offset:1 buckets:[100]}}x60"
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "round(1000 * sub2api:ttft_upstream_first_byte:p95_10m)",
+          "eval_time": "60m",
+          "exp_samples": [
+            {
+              "labels": "{endpoint_class=\"responses\"}",
+              "value": 7727
+            }
+          ]
+        },
+        {
+          "expr": "round(1000 * sub2api:ttft_upstream_first_byte:p99_1h)",
+          "eval_time": "60m",
+          "exp_samples": [
+            {
+              "labels": "{endpoint_class=\"responses\"}",
+              "value": 7945
+            }
+          ]
+        },
+        {
+          "expr": "round(1000 * sub2api:ttft_first_content_token:p95_10m)",
+          "eval_time": "60m",
+          "exp_samples": [
+            {
+              "labels": "{endpoint_class=\"responses\"}",
+              "value": 3864
+            }
+          ]
+        },
+        {
+          "expr": "round(1000 * sub2api:ttft_first_content_token:p99_1h)",
+          "eval_time": "60m",
+          "exp_samples": [
+            {
+              "labels": "{endpoint_class=\"responses\"}",
+              "value": 3972
+            }
+          ]
+        },
+        {
+          "expr": "round(1000 * sub2api:response_stream:p95_10m)",
+          "eval_time": "60m",
+          "exp_samples": [
+            {
+              "labels": "{endpoint_class=\"responses\"}",
+              "value": 1932
+            }
+          ]
+        },
+        {
+          "expr": "round(1000 * sub2api:response_stream:p99_1h)",
+          "eval_time": "60m",
+          "exp_samples": [
+            {
+              "labels": "{endpoint_class=\"responses\"}",
+              "value": 1986
+            }
+          ]
         }
       ]
     },
@@ -223,14 +298,98 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "sub2api_metric_coverage_ratio{kind=\"account\",instance=\"a\"}",
-          "values": "0.5+0x60 0.95+0x60"
+          "series": "sub2api_metric_coverage_ratio{kind=\"request\",instance=\"a\"}",
+          "values": "-1+0x40 0.94+0x39 0.95+0x40"
+        },
+        {
+          "series": "sub2api_metric_coverage_ratio{kind=\"bytes\",instance=\"a\"}",
+          "values": "-1+0x40 0.94+0x39 0.95+0x40"
+        },
+        {
+          "series": "sub2api_metric_coverage_ratio{kind=\"body_bytes\",instance=\"a\"}",
+          "values": "-1+0x40 0.94+0x39 0.95+0x40"
         }
       ],
       "alert_rule_test": [
         {
-          "eval_time": "60m",
+          "eval_time": "40m",
           "alertname": "Sub2apiMetricCoverageLow",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "55m",
+          "alertname": "Sub2apiMetricCoverageLow",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "56m",
+          "alertname": "Sub2apiMetricCoverageLow",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "kind": "request",
+                "instance": "a",
+                "severity": "warning"
+              },
+              "exp_annotations": {
+                "summary": "Sub2apiMetricCoverageLow",
+                "description": "实例 a：Sub2apiMetricCoverageLow (request=0.940)；请结合 V2 看板与样本核实。"
+              }
+            },
+            {
+              "exp_labels": {
+                "kind": "bytes",
+                "instance": "a",
+                "severity": "warning"
+              },
+              "exp_annotations": {
+                "summary": "Sub2apiMetricCoverageLow",
+                "description": "实例 a：Sub2apiMetricCoverageLow (bytes=0.940)；请结合 V2 看板与样本核实。"
+              }
+            },
+            {
+              "exp_labels": {
+                "kind": "body_bytes",
+                "instance": "a",
+                "severity": "warning"
+              },
+              "exp_annotations": {
+                "summary": "Sub2apiMetricCoverageLow",
+                "description": "实例 a：Sub2apiMetricCoverageLow (body_bytes=0.940)；请结合 V2 看板与样本核实。"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "110m",
+          "alertname": "Sub2apiMetricCoverageLow",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "Sub2apiAccountCoverageLow trigger and recover",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "sub2api_metric_coverage_ratio{kind=\"account\",instance=\"a\"}",
+          "values": "-1+0x40 0.79+0x39 0.85+0x40"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "40m",
+          "alertname": "Sub2apiAccountCoverageLow",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "70m",
+          "alertname": "Sub2apiAccountCoverageLow",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "71m",
+          "alertname": "Sub2apiAccountCoverageLow",
           "exp_alerts": [
             {
               "exp_labels": {
@@ -239,14 +398,19 @@
                 "severity": "warning"
               },
               "exp_annotations": {
-                "summary": "Sub2apiMetricCoverageLow",
-                "description": "实例 a：Sub2apiMetricCoverageLow；请结合 V2 看板与样本核实。"
+                "summary": "Sub2apiAccountCoverageLow",
+                "description": "实例 a：Sub2apiAccountCoverageLow (account=0.790)；请结合 V2 看板与样本核实。"
               }
             }
           ]
         },
         {
-          "eval_time": "110m",
+          "eval_time": "120m",
+          "alertname": "Sub2apiAccountCoverageLow",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "120m",
           "alertname": "Sub2apiMetricCoverageLow",
           "exp_alerts": []
         }
@@ -320,16 +484,48 @@
       ]
     },
     {
-      "name": "Sub2apiDownstreamShortfall trigger and recover",
+      "name": "Sub2apiDownstreamShortfall trigger and recover with no abort series, low traffic and high aborts on other instances",
       "interval": "1m",
       "input_series": [
         {
-          "series": "sub2api_transfer_bytes_total{direction=\"resp_upstream\"}",
-          "values": "0+600x60 36000+600x60"
+          "series": "sub2api_transfer_bytes_total{direction=\"resp_upstream\",instance=\"no-aborts\"}",
+          "values": "0+1200000x120"
         },
         {
-          "series": "sub2api_transfer_bytes_total{direction=\"resp_downstream\"}",
-          "values": "0+100x60 6000+600x60"
+          "series": "sub2api_transfer_bytes_total{direction=\"resp_downstream\",instance=\"no-aborts\"}",
+          "values": "0+600000x60 36000000+1200000x60"
+        },
+        {
+          "series": "sub2api_gateway_requests_total{result=\"success\",instance=\"no-aborts\"}",
+          "values": "0+60x120"
+        },
+        {
+          "series": "sub2api_transfer_bytes_total{direction=\"resp_upstream\",instance=\"high-aborts\"}",
+          "values": "0+1200000x120"
+        },
+        {
+          "series": "sub2api_transfer_bytes_total{direction=\"resp_downstream\",instance=\"high-aborts\"}",
+          "values": "0+600000x120"
+        },
+        {
+          "series": "sub2api_gateway_requests_total{result=\"client_abort\",instance=\"high-aborts\"}",
+          "values": "0+20x120"
+        },
+        {
+          "series": "sub2api_gateway_requests_total{result=\"success\",instance=\"high-aborts\"}",
+          "values": "0+80x120"
+        },
+        {
+          "series": "sub2api_transfer_bytes_total{direction=\"resp_upstream\",instance=\"low-traffic\"}",
+          "values": "0+600000x120"
+        },
+        {
+          "series": "sub2api_transfer_bytes_total{direction=\"resp_downstream\",instance=\"low-traffic\"}",
+          "values": "0+300000x120"
+        },
+        {
+          "series": "sub2api_gateway_requests_total{result=\"success\",instance=\"low-traffic\"}",
+          "values": "0+60x120"
         }
       ],
       "alert_rule_test": [
@@ -339,11 +535,12 @@
           "exp_alerts": [
             {
               "exp_labels": {
+                "instance": "no-aborts",
                 "severity": "warning"
               },
               "exp_annotations": {
                 "summary": "Sub2apiDownstreamShortfall",
-                "description": "实例 ：Sub2apiDownstreamShortfall；请结合 V2 看板与样本核实。"
+                "description": "实例 no-aborts：Sub2apiDownstreamShortfall；请结合 V2 看板与样本核实。"
               }
             }
           ]
@@ -351,6 +548,107 @@
         {
           "eval_time": "110m",
           "alertname": "Sub2apiDownstreamShortfall",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "Sub2apiExtremeLatencyTailHigh trigger and recover with fewer than 20 samples on a second instance",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "sub2api_request_phase_seconds{phase=\"response\",instance=\"a\"}",
+          "values": "{{schema:0 count:0 sum:0}}+{{schema:0 count:100 sum:20800 offset:8 buckets:[98 0 2]}}x60 {{schema:0 count:6000 sum:1248000 offset:8 buckets:[5880 0 120]}}+{{schema:0 count:200 sum:40400 offset:8 buckets:[199 0 1]}}x60"
+        },
+        {
+          "series": "sub2api_request_phase_seconds{phase=\"response\",instance=\"sparse\"}",
+          "values": "{{schema:0 count:0 sum:0}}+{{schema:0 count:1 sum:600 offset:10 buckets:[1]}}x120"
+        },
+        {
+          "series": "sub2api_request_phase_seconds{phase=\"headers_end\",instance=\"a\"}",
+          "values": "{{schema:0 count:0 sum:0}}+{{schema:0 count:100 sum:60000 offset:10 buckets:[100]}}x120"
+        },
+        {
+          "series": "sub2api_request_phase_seconds{phase=\"wait\",instance=\"a\"}",
+          "values": "{{schema:3 count:0 sum:0 z_bucket_w:0.001}}+{{schema:3 count:100 sum:0 z_bucket:100 z_bucket_w:0.001}}x120"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "60m",
+          "alertname": "Sub2apiExtremeLatencyTailHigh",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "instance": "a",
+                "phase": "response",
+                "severity": "info"
+              },
+              "exp_annotations": {
+                "summary": "Sub2apiExtremeLatencyTailHigh",
+                "description": "实例 a：phase=response 超 300s 长尾占比 0.020 (>1%)；请结合 V2 看板与样本核实。"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "110m",
+          "alertname": "Sub2apiExtremeLatencyTailHigh",
+          "exp_alerts": []
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "histogram_fraction(300, +Inf, sum by (instance, phase)(rate(sub2api_request_phase_seconds{phase=\"wait\"}[15m])))",
+          "eval_time": "60m",
+          "exp_samples": [
+            {
+              "labels": "{instance=\"a\",phase=\"wait\"}",
+              "value": 0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Sub2apiNativeHistogramBucketLimitHit trigger and recover",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "prometheus_target_scrapes_exceeded_native_histogram_bucket_limit_total{job=\"prometheus\",instance=\"a\"}",
+          "values": "0+0x20 1+0x40"
+        },
+        {
+          "series": "prometheus_target_scrapes_exceeded_native_histogram_bucket_limit_total{job=\"sub2api\",instance=\"a\"}",
+          "values": "0+0x20 1+0x40"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "24m",
+          "alertname": "Sub2apiNativeHistogramBucketLimitHit",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "26m",
+          "alertname": "Sub2apiNativeHistogramBucketLimitHit",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "job": "prometheus",
+                "instance": "a",
+                "severity": "warning"
+              },
+              "exp_annotations": {
+                "summary": "Sub2apiNativeHistogramBucketLimitHit",
+                "description": "Prometheus 实例 a 因原生直方图超出桶数限制而拒绝了抓取。此计数涵盖所有抓取目标，请检查目标及其 native_histogram_bucket_limit 配置。"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "40m",
+          "alertname": "Sub2apiNativeHistogramBucketLimitHit",
           "exp_alerts": []
         }
       ]
@@ -741,6 +1039,10 @@
         {
           "series": "sub2api_request_phase_seconds_count{phase=\"response\",instance=\"b\"}",
           "values": "0+10x60 600+0x60"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"b\"}",
+          "values": "0+10x60 600+0x60"
         }
       ],
       "alert_rule_test": [
@@ -780,11 +1082,19 @@
           "values": "0+0x60 0+0x60"
         },
         {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"a\"}",
+          "values": "0+10x60 600+0x60"
+        },
+        {
           "series": "sub2api_ops_eligible_requests_total{instance=\"b\"}",
           "values": "0+10x60 600+0x60"
         },
         {
           "series": "sub2api_request_phase_seconds_count{phase=\"response\",instance=\"b\"}",
+          "values": "0+10x60 600+0x60"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"b\"}",
           "values": "0+10x60 600+0x60"
         }
       ],
@@ -849,6 +1159,10 @@
         {
           "series": "sub2api_request_phase_seconds_count{phase=\"response\",instance=\"a\"}",
           "values": "0+1x60 60+0x60"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"a\"}",
+          "values": "0+1x60 60+0x60"
         }
       ],
       "alert_rule_test": [
@@ -889,6 +1203,10 @@
           "values": "0+10x60 600+0x60"
         },
         {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"healthy\"}",
+          "values": "0+10x60 600+0x60"
+        },
+        {
           "series": "sub2api_ops_eligible_requests_total{instance=\"idle\"}",
           "values": "0+0x60 0+0x60"
         }
@@ -922,6 +1240,156 @@
         },
         {
           "eval_time": "65m",
+          "alertname": "Sub2apiInstrumentationStalled",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "Mixed traffic with stalled HTTP and healthy WS turns",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "sub2api_ops_eligible_requests_total{instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_ops_ws_eligible_turns_total{instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_request_phase_seconds_count{phase=\"finish\",instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"a\"}",
+          "values": "0+0x16"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"ws\",instance=\"a\"}",
+          "values": "0+1x16"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "4m",
+          "alertname": "Sub2apiInstrumentationStalled",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "instance": "a",
+                "severity": "critical"
+              },
+              "exp_annotations": {
+                "summary": "Sub2apiInstrumentationStalled",
+                "description": "实例 a：Sub2apiInstrumentationStalled；请结合 V2 看板与样本核实。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Mixed traffic with healthy HTTP and stalled WS turns",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "sub2api_ops_eligible_requests_total{instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_ops_ws_eligible_turns_total{instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_request_phase_seconds_count{phase=\"finish\",instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"ws\",instance=\"a\"}",
+          "values": "0+0x16"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "4m",
+          "alertname": "Sub2apiInstrumentationStalled",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "instance": "a",
+                "severity": "critical"
+              },
+              "exp_annotations": {
+                "summary": "Sub2apiInstrumentationStalled",
+                "description": "实例 a：Sub2apiInstrumentationStalled；请结合 V2 看板与样本核实。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Mixed traffic with healthy HTTP and WS turns",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "sub2api_ops_eligible_requests_total{instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_ops_ws_eligible_turns_total{instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_request_phase_seconds_count{phase=\"finish\",instance=\"a\"}",
+          "values": "0+2x16"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"a\"}",
+          "values": "0+1x16"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"ws\",instance=\"a\"}",
+          "values": "0+1x16"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "4m",
+          "alertname": "Sub2apiInstrumentationStalled",
+          "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "WS-only 101 handshakes with zero eligible turns",
+      "interval": "15s",
+      "input_series": [
+        {
+          "series": "sub2api_ops_eligible_requests_total{instance=\"a\"}",
+          "values": "0+0x16"
+        },
+        {
+          "series": "sub2api_ops_ws_eligible_turns_total{instance=\"a\"}",
+          "values": "0+0x16"
+        },
+        {
+          "series": "sub2api_request_phase_seconds_count{phase=\"finish\",instance=\"a\"}",
+          "values": "0+0x16"
+        },
+        {
+          "series": "sub2api_http_requests_total{method=\"GET\",status_code=\"101\",instance=\"a\"}",
+          "values": "0+1x16"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "4m",
           "alertname": "Sub2apiInstrumentationStalled",
           "exp_alerts": []
         }
@@ -1102,8 +1570,24 @@
           "values": "0+10x60"
         },
         {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"mixed\"}",
+          "values": "0+10x60"
+        },
+        {
           "series": "sub2api_metric_coverage_ratio{kind=\"account\",instance=\"mixed\"}",
           "values": "0.95+0x60"
+        },
+        {
+          "series": "sub2api_metric_coverage_ratio{kind=\"request\",instance=\"mixed\"}",
+          "values": "0.98+0x60"
+        },
+        {
+          "series": "sub2api_metric_coverage_ratio{kind=\"bytes\",instance=\"mixed\"}",
+          "values": "0.98+0x60"
+        },
+        {
+          "series": "sub2api_metric_coverage_ratio{kind=\"body_bytes\",instance=\"mixed\"}",
+          "values": "0.98+0x60"
         },
         {
           "series": "sub2api_gateway_requests_total{result=\"success\",failure_reason=\"\"}",
@@ -1138,6 +1622,11 @@
         {
           "eval_time": "60m",
           "alertname": "Sub2apiMetricCoverageLow",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "60m",
+          "alertname": "Sub2apiAccountCoverageLow",
           "exp_alerts": []
         },
         {
@@ -1186,6 +1675,22 @@
         {
           "series": "sub2api_gateway_requests_total{result=\"gateway_error\",failure_reason=\"unknown\"}",
           "values": "0+0x60"
+        },
+        {
+          "series": "sub2api_ops_eligible_requests_total{instance=\"a\"}",
+          "values": "0+10x60"
+        },
+        {
+          "series": "sub2api_request_phase_seconds_count{phase=\"finish\",instance=\"a\"}",
+          "values": "0+10x60"
+        },
+        {
+          "series": "sub2api_ops_recorded_requests_total{transport=\"http\",instance=\"a\"}",
+          "values": "0+10x60"
+        },
+        {
+          "series": "sub2api_metric_coverage_ratio{kind=\"request\",instance=\"a\"}",
+          "values": "1+0x60"
         }
       ],
       "alert_rule_test": [
@@ -1197,6 +1702,16 @@
         {
           "eval_time": "60m",
           "alertname": "Sub2apiGatewaySelfError",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "60m",
+          "alertname": "Sub2apiInstrumentationStalled",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "60m",
+          "alertname": "Sub2apiMetricCoverageLow",
           "exp_alerts": []
         }
       ]

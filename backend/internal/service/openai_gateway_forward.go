@@ -918,13 +918,32 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 			return true
 		}
+		wsCtx := ctx
+		startWSAttempt := func() {
+			observeForwardOps(func() {
+				if ops.rec == nil {
+					return
+				}
+				ops.stage, ops.status, ops.code, ops.handle, ops.cause = "", 0, "", nil, nil
+				ops.attempt = ops.rec.StartAttempt(account.Name)
+				wsCtx = ops.context(ctx)
+			})
+		}
+		startWSAttempt()
+		defer func() { ops.finishWS(ctx, result, forwardErr) }()
 		retryBudget := s.openAIWSRetryTotalBudget()
 		retryStartedAt := time.Now()
 	wsRetryLoop:
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			if attempt > 1 {
+				// The previous send may already have a locked response. A replay
+				// initiated by this application gets its own timing and outcome.
+				ops.finishWS(ctx, wsResult, wsErr)
+				startWSAttempt()
+			}
 			wsAttempts = attempt
 			wsResult, wsErr = s.forwardOpenAIWSV2(
-				ctx,
+				wsCtx,
 				c,
 				account,
 				wsReqBody,
@@ -1602,10 +1621,133 @@ func (s *OpenAIGatewayService) codexIdentityOverrideUA(account *Account) string 
 	return account.GetOpenAIUserAgent()
 }
 
-// openAIResponsesOps carries one logical HTTP forward through local retries.
-// Response identity remains a candidate until the consumer's retry decision is
-// final, so compact/error responses discarded by that decision cannot lock it.
 type openAIResponsesOpsKey struct{}
+
+// openAIStreamOps is owned by the stream consumer. Legacy FirstTokenMs can
+// include protocol preambles, so it cannot serve as the content-observed flag.
+type openAIStreamOps struct {
+	handle        *monitoring.OpsResponse
+	rec           *monitoring.OpsRecorder
+	ctx           context.Context
+	clientCtx     context.Context
+	contentMarked bool
+}
+
+func newOpenAIStreamOps(ctx context.Context, c *gin.Context) openAIStreamOps {
+	o := openAIStreamOps{ctx: ctx}
+	observeForwardOps(func() {
+		o.rec = opsRecorderFromContext(ctx, c)
+		if c != nil && c.Request != nil {
+			o.clientCtx = c.Request.Context()
+		}
+		if o.rec == nil {
+			if bridge := openAIBridgeOpsForConsumer(c); bridge != nil {
+				o.rec = bridge.rec
+			}
+		}
+	})
+	return o
+}
+
+func (o *openAIStreamOps) canceled() bool {
+	return (o.ctx != nil && o.ctx.Err() != nil) || (o.clientCtx != nil && o.clientCtx.Err() != nil)
+}
+
+func (o *openAIStreamOps) complete(disconnected bool) {
+	observeForwardOps(func() {
+		if o.rec == nil {
+			return
+		}
+		if disconnected || o.canceled() || o.rec.ClientAborted() {
+			if disconnected {
+				o.rec.MarkClientAbort("response")
+			}
+			o.rec.AddBytes("resp_upstream", 0, "partial")
+			return
+		}
+		o.rec.MarkResponseCompleteFor(o.handle)
+	})
+}
+
+func (o *openAIStreamOps) content(payload, eventType string) {
+	if o.rec == nil || o.contentMarked {
+		return
+	}
+	if o.hasContent(payload, eventType) {
+		o.markContent()
+	}
+}
+
+func (o *openAIStreamOps) hasContent(payload, eventType string) (found bool) {
+	observeForwardOps(func() { found = openAIStreamHasContent(payload, eventType) })
+	return found
+}
+
+func (o *openAIStreamOps) markContent() {
+	observeForwardOps(func() {
+		if o.rec != nil && !o.contentMarked && !o.canceled() && !o.rec.ClientAborted() {
+			o.rec.MarkFirstContentToken()
+			o.contentMarked = true
+		}
+	})
+}
+
+func (o *openAIStreamOps) contentBytes(payload []byte, eventType string) {
+	if o.rec != nil && !o.contentMarked {
+		o.content(string(payload), eventType)
+	}
+}
+
+func openAIStreamHasContent(payload, eventType string) bool {
+	if eventType == "" {
+		eventType = gjson.Get(payload, "type").String()
+	}
+	switch eventType {
+	case "response.output_item.added", "response.output_item.done":
+		item := gjson.Get(payload, "item")
+		if (item.Get("type").String() == "function_call" || item.Get("type").String() == "custom_tool_call") && item.Get("name").String() != "" {
+			return true
+		}
+		return openAIStreamItemHasVisibleOutput(item)
+	case "response.refusal.done":
+		return gjson.Get(payload, "refusal").String() != ""
+	case "content_block_delta":
+		delta := gjson.Get(payload, "delta")
+		return delta.Get("text").String() != "" || delta.Get("thinking").String() != "" || delta.Get("partial_json").String() != ""
+	case "content_block_start":
+		block := gjson.Get(payload, "content_block")
+		return block.Get("text").String() != "" || block.Get("thinking").String() != "" ||
+			(block.Get("type").String() == "tool_use" && block.Get("name").String() != "")
+	case "":
+		for _, choice := range gjson.Get(payload, "choices").Array() {
+			delta := choice.Get("delta")
+			if delta.Get("content").String() != "" || delta.Get("reasoning_content").String() != "" || delta.Get("refusal").String() != "" ||
+				delta.Get("function_call.name").String() != "" || delta.Get("function_call.arguments").String() != "" {
+				return true
+			}
+			for _, tool := range delta.Get("tool_calls").Array() {
+				if tool.Get("function.name").String() != "" || tool.Get("function.arguments").String() != "" {
+					return true
+				}
+			}
+		}
+		return false
+	case "image_generation.partial_image", "image_edit.partial_image", "image_generation.completed", "image_edit.completed":
+		return gjson.Get(payload, "b64_json").String() != "" || gjson.Get(payload, "url").String() != ""
+	default:
+		if !strings.HasPrefix(eventType, "response.") {
+			return false
+		}
+		if strings.HasSuffix(eventType, ".delta") {
+			delta := gjson.Get(payload, "delta")
+			return delta.Type == gjson.String && delta.Str != ""
+		}
+		return openAIStreamDataStartsVisibleOutput(payload, eventType)
+	}
+}
+
+// openAIResponsesOps tracks a logical upstream attempt. HTTP compact responses
+// remain candidates until the consumer decides whether to replay the request.
 type openAIResponsesOps struct {
 	*compatForwardOps
 	handle *monitoring.OpsResponse
@@ -1616,7 +1758,9 @@ type openAIResponsesOps struct {
 }
 
 func newOpenAIResponsesOps(ctx context.Context, c *gin.Context, a *Account) *openAIResponsesOps {
-	return &openAIResponsesOps{compatForwardOps: newCompatForwardOps(ctx, c, a)}
+	o := &openAIResponsesOps{compatForwardOps: &compatForwardOps{client: c, account: a}}
+	observeForwardOps(func() { o.rec = opsRecorderFromContext(ctx, c) })
+	return o
 }
 func (o *openAIResponsesOps) prepare(req *http.Request) *http.Request {
 	o.stage = ""
@@ -1637,7 +1781,7 @@ func (o *openAIResponsesOps) context(ctx context.Context) context.Context {
 	return context.WithValue(monitoring.WithAttempt(ctx, o.attempt), openAIResponsesOpsKey{}, o)
 }
 func (o *openAIResponsesOps) response(resp *http.Response) {
-	o.handle = monitoring.ResponseHandle(resp)
+	observeForwardOps(func() { o.handle = monitoring.ResponseHandle(resp) })
 	o.status = resp.StatusCode
 	o.stage = "headers"
 }
@@ -1656,6 +1800,43 @@ func (o *openAIResponsesOps) failure(err error, stage string, status int, code s
 	o.status = status
 	o.code = code
 }
+func (o *openAIResponsesOps) finishWS(ctx context.Context, result *OpenAIForwardResult, err error) {
+	observeForwardOps(func() {
+		if o.rec == nil || (result == nil && err == nil) {
+			return
+		}
+		var dialErr *openAIWSDialError
+		if errors.As(err, &dialErr) && dialErr != nil {
+			o.status = dialErr.StatusCode
+		}
+		ctxErr := ctx.Err()
+		if o.rec.ClientAborted() || errors.Is(ctxErr, context.Canceled) || errors.Is(err, context.Canceled) {
+			if err != nil {
+				o.rec.RecordErrorDetails(err.Error(), o.status, o.code)
+			}
+			o.fail(nil, "response", 0, "", true)
+			return
+		}
+		if err != nil && ctxErr == nil && o.stage == "body" && o.status == 0 && o.code != "" {
+			// WS error envelopes can carry an upstream code with no HTTP status.
+			kind, reason, evidence := monitoring.ClassifyStreamFailure(0, 0, o.code)
+			if kind == "upstream_error" {
+				o.rec.RecordErrorDetails(err.Error(), 0, o.code)
+				o.attempt.Done(kind, reason, evidence)
+				return
+			}
+		}
+		if ctxErr != nil {
+			o.cause = ctxErr
+			o.status = 0
+			if err == nil {
+				err = ctxErr
+			}
+		}
+		o.finish(result, err)
+	})
+}
+
 func (o *openAIResponsesOps) finish(result *OpenAIForwardResult, err error) {
 	// A business panic unwinds defers without a return value. Leave that attempt
 	// for Recovery/Finalize rather than publishing a false success.

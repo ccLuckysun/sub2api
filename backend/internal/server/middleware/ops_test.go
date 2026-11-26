@@ -167,7 +167,7 @@ func TestOpsMiddlewareGatewaySettlement(t *testing.T) {
 			require.Zero(t, failedBody.closes, "entry middleware never closes the request body")
 			s.now.Store(1)
 			s.runtime.Coverage.Flush()
-			require.Equal(t, .5, testutil.ToFloat64(m.Coverage.WithLabelValues("request")), "one completed gateway request and one unfinished entry")
+			require.Equal(t, 1.0, testutil.ToFloat64(m.Coverage.WithLabelValues("request")), "one completed gateway request and one unfinished entry")
 		})
 	}
 }
@@ -193,7 +193,7 @@ func TestOpsMiddlewareExcludedRoutesAndFullPath(t *testing.T) {
 			require.Zero(t, totalOpsCounter(t, s.instruments.Registry, "sub2api_gateway_requests_total"))
 			s.now.Store(1)
 			s.runtime.Coverage.Flush()
-			require.Equal(t, 0.0, testutil.ToFloat64(s.instruments.Ops.Coverage.WithLabelValues("request")))
+			require.Equal(t, -1.0, testutil.ToFloat64(s.instruments.Ops.Coverage.WithLabelValues("request")))
 		})
 	}
 	s := newOpsTestStack(t, true)
@@ -230,14 +230,52 @@ func TestOpsMiddlewareResponsesWebSocketExcludedFromOps(t *testing.T) {
 	defer conn.CloseNow()
 
 	require.Nil(t, <-recCh)
+	require.Zero(t, testutil.ToFloat64(stack.instruments.Metrics.OpsWSEligibleTurnsTotal))
 	require.Zero(t, testutil.ToFloat64(stack.instruments.Metrics.OpsEligibleRequestsTotal))
 	require.Zero(t, totalOpsCounter(t, stack.instruments.Registry, "sub2api_gateway_requests_total"))
 	require.NoError(t, conn.CloseNow())
 	require.Eventually(t, func() bool {
 		return totalOpsCounter(t, stack.instruments.Registry, "sub2api_http_requests_total") == 1
 	}, 3*time.Second, 10*time.Millisecond)
+	require.Zero(t, testutil.ToFloat64(stack.instruments.Metrics.OpsWSEligibleTurnsTotal))
+	require.Zero(t, totalOpsCounter(t, stack.instruments.Registry, "sub2api_ops_recorded_requests_total"))
 	require.Zero(t, testutil.ToFloat64(stack.instruments.Metrics.OpsEligibleRequestsTotal))
 	require.Zero(t, totalOpsCounter(t, stack.instruments.Registry, "sub2api_gateway_requests_total"))
+}
+
+func TestMetricsMiddlewareWSEligibleTurns(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v2_enabled_%t", enabled), func(t *testing.T) {
+			s := newOpsTestStack(t, enabled)
+			m := s.instruments.Metrics
+			router := gin.New()
+			router.Use(gin.HandlerFunc(NewMetricsMiddleware(m)), OpsMiddleware(s.cfg, s.runtime))
+			router.GET("/v1/responses", func(c *gin.Context) {
+				ctx := c.Request.Context()
+				c.Status(http.StatusSwitchingProtocols)
+				c.Writer.WriteHeaderNow()
+				require.Zero(t, testutil.ToFloat64(m.OpsWSEligibleTurnsTotal))
+				for turn := 1; turn <= 2; turn++ {
+					monitoring.RecordOpsWSEligibleTurn(ctx)
+					require.Equal(t, float64(turn), testutil.ToFloat64(m.OpsWSEligibleTurnsTotal))
+					_, r, owned := monitoring.BeginWSTurnRecorder(ctx, "/v1/responses")
+					require.Equal(t, enabled, owned)
+					r.Finalize(monitoring.FinalizeInput{Status: http.StatusOK})
+				}
+			})
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			req.Header.Set("Upgrade", "websocket")
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusSwitchingProtocols, w.Code)
+			require.Zero(t, testutil.ToFloat64(m.OpsEligibleRequestsTotal))
+			require.Equal(t, 2.0, testutil.ToFloat64(m.OpsWSEligibleTurnsTotal))
+			if enabled {
+				require.Equal(t, 2.0, testutil.ToFloat64(s.instruments.Ops.OpsRecordedRequests.WithLabelValues("ws")))
+				require.Zero(t, testutil.ToFloat64(s.instruments.Ops.OpsRecordedRequests.WithLabelValues("http")))
+			}
+		})
+	}
 }
 
 func TestOpsMiddlewareDisabledBehaviorIdentical(t *testing.T) {
@@ -396,10 +434,6 @@ func TestOpsMiddlewareBodyAndDownstreamBytes(t *testing.T) {
 					consumed, readErr = io.ReadAll(c.Request.Body)
 				}
 				require.NoError(t, readErr)
-				// Known-empty upstream directions isolate downstream completeness in M-9;
-				// the fixture creates no attempt and sends no upstream request.
-				rec.AddBytes("req_upstream", 0, "complete")
-				rec.AddBytes("resp_upstream", 0, "complete")
 				if tc.abort {
 					rec.MarkClientAbort("response")
 				}
@@ -445,6 +479,7 @@ func TestOpsMiddlewareBodyAndDownstreamBytes(t *testing.T) {
 				require.Zero(t, testutil.ToFloat64(s.instruments.Ops.TransferBytes.WithLabelValues(dir)), dir)
 			}
 			count, sum := opsBodyHistogram(t, s.instruments.Ops)
+			require.Equal(t, float64(wantWire), testutil.ToFloat64(s.instruments.Ops.RequestBodyMax.WithLabelValues("responses")))
 			if tc.unread {
 				require.Zero(t, count)
 			} else {
@@ -476,8 +511,8 @@ func TestOpsMiddlewareBodyAndDownstreamBytes(t *testing.T) {
 			require.Zero(t, totalOpsCounter(t, s.instruments.Registry, "sub2api_model_requests_total"))
 			s.now.Store(1)
 			s.runtime.Coverage.Flush()
-			wantBytes := .5
-			if tc.unread || tc.partial || tc.abort || tc.panicFlag {
+			wantBytes := 1.0
+			if tc.partial || tc.abort || tc.panicFlag {
 				wantBytes = 0
 			}
 			require.Equal(t, wantBytes, testutil.ToFloat64(s.instruments.Ops.Coverage.WithLabelValues("bytes")), "partial downstream never becomes complete")
@@ -616,5 +651,107 @@ func TestOpsMiddlewarePassesRuntimeSampleSink(t *testing.T) {
 		require.NotEmpty(t, sample.RequestID)
 	default:
 		t.Fatal("runtime sink was not propagated")
+	}
+}
+
+func TestOpsMiddlewareBodylessAttemptCoverage(t *testing.T) {
+	for _, unread := range []bool{true, false} {
+		s := newOpsTestStack(t, true)
+		samples := make(chan monitoring.OpsSample, 1)
+		s.runtime.SampleSink = middlewareSampleSink{samples: samples}
+		router := gin.New()
+		router.Use(OpsMiddleware(s.cfg, s.runtime))
+		router.GET("/v1/images/tasks/:task_id", func(c *gin.Context) {
+			rec := monitoring.RecorderFromContext(c.Request.Context())
+			a := rec.StartAttempt("account")
+			a.Sent()
+			outgoing := &http.Request{Body: http.NoBody}
+			monitoring.ObserveHTTPRequest(rec, outgoing)
+			require.Equal(t, http.NoBody, outgoing.Body)
+			rec.MarkResponseComplete()
+			a.Done("success", "", monitoring.FailureEvidence{})
+			c.String(200, "ok")
+		})
+		req := httptest.NewRequest(http.MethodGet, "/v1/images/tasks/123", nil)
+		want := 1.0
+		if unread {
+			req.Body = io.NopCloser(strings.NewReader("unread"))
+			req.ContentLength = -1
+			want = 0
+		}
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, 200, w.Code)
+		require.Equal(t, want, testutil.ToFloat64(s.instruments.Ops.Coverage.WithLabelValues("bytes")))
+		require.Equal(t, want, testutil.ToFloat64(s.instruments.Ops.Coverage.WithLabelValues("body_bytes")))
+		require.Len(t, samples, 1)
+		sample := <-samples
+		require.Nil(t, sample.BytesInWire)
+		require.Equal(t, "unknown", *sample.BytesInWireStatus)
+		require.Zero(t, *sample.BodyReadMs)
+	}
+}
+
+func TestOpsMiddlewareUnreadPOSTBodyCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   float64
+	}{
+		{http.StatusOK, 0},
+		{http.StatusUnauthorized, 1},
+		{http.StatusTooManyRequests, 1},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			s := newOpsTestStack(t, true)
+			router := s.router(func(c *gin.Context) { c.AbortWithStatus(tc.status) }, nil, true)
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("unread")))
+			require.Equal(t, tc.status, w.Code)
+			require.Equal(t, tc.want, testutil.ToFloat64(s.runtime.Metrics.Coverage.WithLabelValues("body_bytes")))
+		})
+	}
+}
+
+func TestOpsMiddlewareWSTurnRecorders(t *testing.T) {
+	s := newOpsTestStack(t, true)
+	samples := make(chan monitoring.OpsSample, 2)
+	s.runtime.SampleSink = middlewareSampleSink{samples: samples}
+	router := gin.New()
+	router.Use(OpsMiddleware(s.cfg, s.runtime))
+	router.GET("/v1/responses", func(c *gin.Context) {
+		session := c.Request.Context()
+		require.Nil(t, monitoring.RecorderFromContext(session))
+		require.NotNil(t, monitoring.WSObserverFromContext(session))
+		require.Zero(t, totalOpsCounter(t, s.instruments.Registry, "sub2api_gateway_requests_total"))
+		var first *monitoring.OpsRecorder
+		for turn := 0; turn < 2; turn++ {
+			ctx, rec, owned := monitoring.BeginWSTurnRecorder(session, "/fallback")
+			require.True(t, owned)
+			require.Same(t, rec, monitoring.RecorderFromContext(ctx))
+			require.NotSame(t, first, rec)
+			if turn == 0 {
+				first = rec
+				rec.MergeMeta(monitoring.OpsRequestMeta{UserID: 7, APIKeyID: 42})
+			}
+			rec.Finalize(monitoring.FinalizeInput{Status: http.StatusOK, BodyAbsent: true})
+		}
+		require.Nil(t, monitoring.RecorderFromContext(session))
+		c.Status(http.StatusSwitchingProtocols)
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("X-Request-ID", "session")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusSwitchingProtocols, w.Code)
+	require.Equal(t, 2.0, totalOpsCounter(t, s.instruments.Registry, "sub2api_gateway_requests_total"))
+	require.Equal(t, 1.0, testutil.ToFloat64(s.runtime.Metrics.Coverage.WithLabelValues("request")))
+	require.Equal(t, .5, testutil.ToFloat64(s.runtime.Metrics.Coverage.WithLabelValues("user")))
+	require.Len(t, samples, 2)
+	for i := 0; i < 2; i++ {
+		sample := <-samples
+		require.Equal(t, "session", sample.RequestID)
+		require.Equal(t, "GET", *sample.HTTPMethod)
+		require.Equal(t, "/v1/responses", *sample.Endpoint)
 	}
 }

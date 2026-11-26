@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -53,7 +54,7 @@ func TestOpsSampleRecorderFieldMapping(t *testing.T) {
 	require.EqualValues(t, 11, *sample.UserID)
 	require.Equal(t, "alice@example.com", *sample.UserEmail)
 	require.EqualValues(t, 12, *sample.APIKeyID)
-	require.Equal(t, "prod-key", *sample.APIKeyName)
+	require.Equal(t, meta.APIKeyName, *sample.APIKeyName)
 	require.Equal(t, "sk-ant-a…9z0x", *sample.APIKeyMasked)
 	require.EqualValues(t, 13, *sample.AccountID)
 	require.Equal(t, "acct-primary", *sample.AccountName)
@@ -93,6 +94,7 @@ func TestOpsSampleRecorderFieldMapping(t *testing.T) {
 	allMetrics := readRecorderMetrics(t, h.registry)
 	durMetrics := allMetrics["sub2api_gateway_request_duration_seconds"]
 	require.Len(t, durMetrics, 1)
+	require.Equal(t, "responses", durMetrics[0].labels["endpoint_class"])
 	require.EqualValues(t, 1, durMetrics[0].count)
 	require.InDelta(t, 0.110, durMetrics[0].sum, 1e-6)
 }
@@ -460,4 +462,41 @@ func TestOpsSampleRecorderRecordErrorDetailsPriorityAndConcurrency(t *testing.T)
 		require.Len(t, samples, 1)
 		mu.Unlock()
 	})
+}
+
+func TestFirstContentTokenHistogramAndSample(t *testing.T) {
+	for _, marked := range []bool{true, false} {
+		h := newRecorderHarness(t)
+		h.r.windowMax = NewOpsWindowMax(h.m, h.clock.now)
+		h.r.MergeMeta(OpsRequestMeta{EndpointClass: " chat "})
+		var sample OpsSample
+		h.r.sampleSink = sampleSinkFunc(func(s OpsSample) bool { sample = s; return true })
+		h.clock.at(125)
+		if marked {
+			h.r.MarkFirstContentToken()
+			h.clock.at(170)
+			h.r.MarkFirstContentToken()
+		}
+		h.clock.at(200)
+		h.r.Finalize(FinalizeInput{Status: 200})
+		h.r.MarkFirstContentToken()
+		h.r.Finalize(FinalizeInput{Status: 200})
+		all := readRecorderMetrics(t, h.registry)
+		data, err := json.Marshal(sample)
+		require.NoError(t, err)
+		if marked {
+			require.Equal(t, 125, *sample.FirstContentTokenMs)
+			require.Contains(t, string(data), `"first_content_token_ms":125`)
+			labels := map[string]string{"endpoint_class": "chat"}
+			metric := metricWithLabels(t, all, "sub2api_first_content_token_seconds", labels)
+			require.EqualValues(t, 1, metric.count)
+			require.Equal(t, .125, metric.sum)
+			require.Equal(t, .125, metricWithLabels(t, all, "sub2api_first_content_token_max_seconds", labels).gauge)
+		} else {
+			require.Nil(t, sample.FirstContentTokenMs)
+			require.NotContains(t, string(data), "first_content_token_ms")
+			require.Empty(t, all["sub2api_first_content_token_seconds"])
+			require.Empty(t, all["sub2api_first_content_token_max_seconds"])
+		}
+	}
 }

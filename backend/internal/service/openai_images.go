@@ -1087,6 +1087,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 
 	usage := OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
+	streamOps := newOpenAIStreamOps(nil, c)
 	var firstTokenMs *int
 	clientDisconnected := false
 	lastDownstreamWriteAt := time.Now()
@@ -1137,6 +1138,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	processSSEData := func(dataBytes []byte) {
 		if streamErr != nil {
 			return
+		}
+		if !clientDisconnected {
+			streamOps.contentBytes(dataBytes, "")
 		}
 		seenSSEData = true
 		fallbackBody.Reset()

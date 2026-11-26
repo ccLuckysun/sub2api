@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // OpsRequestMeta holds request/sample metadata. Raw values never become metric
@@ -27,13 +29,97 @@ type OpsRequestMeta struct {
 	Platform, Model, Endpoint, EndpointClass string
 }
 
-// FinalizeInput is the response status and the marker supplied by Recovery.
+// FinalizeInput carries the final response status and request facts from middleware.
 type FinalizeInput struct {
-	Status int
-	Panic  bool
+	Status     int
+	Panic      bool
+	BodyAbsent bool // Original inbound request had no body.
+}
+
+type opsTurnFactoryKey struct{}
+type opsTurnFactory struct {
+	metrics *OpsMetrics
+	path    string
+}
+type opsBaseMetaKey struct{}
+type opsWSEligibleTurnCounterKey struct{}
+
+// WithOpsWSEligibleTurnCounter attaches the baseline counter to a WS session.
+func WithOpsWSEligibleTurnCounter(ctx context.Context, counter prometheus.Counter) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, opsWSEligibleTurnCounterKey{}, counter)
+}
+
+// RecordOpsWSEligibleTurn counts one eligible turn independently of V2 recording.
+func RecordOpsWSEligibleTurn(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	safeBodyObserve(func() {
+		if counter, _ := ctx.Value(opsWSEligibleTurnCounterKey{}).(prometheus.Counter); counter != nil {
+			counter.Inc()
+		}
+	})
+}
+
+// WithOpsTurnFactory configures per-turn recording without opening a request.
+func WithOpsTurnFactory(ctx context.Context, m *OpsMetrics, routePath string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, opsTurnFactoryKey{}, opsTurnFactory{metrics: m, path: routePath})
+}
+
+// WithOpsBaseMeta stores the session metadata inherited by each new turn.
+func WithOpsBaseMeta(ctx context.Context, meta OpsRequestMeta) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	base, _ := ctx.Value(opsBaseMetaKey{}).(OpsRequestMeta)
+	base.merge(meta)
+	return context.WithValue(ctx, opsBaseMetaKey{}, base)
+}
+
+// BeginWSTurnRecorder borrows an existing recorder or opens a turn using the
+// session factory. Only an owning caller should finalize the returned recorder.
+func BeginWSTurnRecorder(ctx context.Context, fallbackPath string) (turnCtx context.Context, rec *OpsRecorder, owned bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if existing := RecorderFromContext(ctx); existing != nil {
+		return ctx, existing, false
+	}
+	factory, _ := ctx.Value(opsTurnFactoryKey{}).(opsTurnFactory)
+	if factory.metrics == nil {
+		return ctx, nil, false
+	}
+	path := factory.path
+	if path == "" {
+		path = fallbackPath
+	}
+	turnCtx = ctx
+	safeBodyObserve(func() {
+		turnCtx, rec = beginGatewayRequestWithTransport(ctx, path, factory.metrics, time.Now, "ws")
+		if meta, ok := ctx.Value(opsBaseMetaKey{}).(OpsRequestMeta); ok {
+			rec.MergeMeta(meta)
+		}
+	})
+	return turnCtx, rec, rec != nil
 }
 
 type attemptContextKey struct{}
+
+type windowMaxContextKey struct{}
+
+// WithOpsWindowMax attaches the shared minute maxima to new gateway recorders.
+func WithOpsWindowMax(ctx context.Context, windowMax *OpsWindowMax) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, windowMaxContextKey{}, windowMax)
+}
 
 type recorderContextKey struct{}
 type recorderDependenciesKey struct{}
@@ -44,7 +130,7 @@ type recorderDependencies struct {
 }
 
 // WithOpsRecorderDependencies supplies the immutable startup account snapshot
-// and shared minute accumulator without global state. It does not create a
+// and shared coverage accumulator without global state. It does not create a
 // Recorder. A missing snapshot maps every account to unknown.
 func WithOpsRecorderDependencies(ctx context.Context, accounts *AccountLabels, coverage *OpsCoverage, sinks ...OpsSampleSink) context.Context {
 	if ctx == nil {
@@ -64,6 +150,10 @@ func BeginGatewayRequest(ctx context.Context, path string, m *OpsMetrics) (conte
 }
 
 func beginGatewayRequestAt(ctx context.Context, path string, m *OpsMetrics, now func() time.Time) (context.Context, *OpsRecorder) {
+	return beginGatewayRequestWithTransport(ctx, path, m, now, "http")
+}
+
+func beginGatewayRequestWithTransport(ctx context.Context, path string, m *OpsMetrics, now func() time.Time, transport string) (context.Context, *OpsRecorder) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -76,7 +166,9 @@ func beginGatewayRequestAt(ctx context.Context, path string, m *OpsMetrics, now 
 	deps, _ := ctx.Value(recorderDependenciesKey{}).(recorderDependencies)
 	entry := now()
 	r := &OpsRecorder{sampleSink: deps.sink, internalRequestID: fmt.Sprintf("internal-%d-%d", entry.UnixNano(), opsRequestSequence.Add(1)), metrics: m, now: now, entry: entry, path: path, accounts: deps.accounts, coverage: deps.coverage, bytes: make(map[string]byteObservation)}
-	r.coverageToken = r.coverage.Entry()
+	r.windowMax, _ = ctx.Value(windowMaxContextKey{}).(*OpsWindowMax)
+	r.transport = transport
+	r.coverageToken = r.coverage.entry()
 	return context.WithValue(ctx, recorderContextKey{}, r), r
 }
 
@@ -133,6 +225,7 @@ type OpsRecorder struct {
 	now                          func() time.Time
 	entry                        time.Time
 	path                         string
+	transport                    string
 	meta                         OpsRequestMeta
 	httpMethod                   string
 	errorMessage                 string
@@ -141,7 +234,11 @@ type OpsRecorder struct {
 	errorAttemptIdx              int
 	accounts                     *AccountLabels
 	coverage                     *OpsCoverage
-	coverageToken                *CoverageToken
+	windowMax                    *OpsWindowMax
+	firstContentTokenMarked      bool
+	firstContentTokenAt          time.Time
+	activeResp                   *OpsResponse
+	coverageToken                CoverageToken
 	finalized                    bool
 	bodyMarked                   bool
 	bodyAt                       time.Time
@@ -181,32 +278,38 @@ func (r *OpsRecorder) MergeMeta(m OpsRequestMeta) {
 	if r.finalized {
 		return
 	}
-	mergeNonEmptyString(&r.meta.RequestID, m.RequestID)
-	mergeNonEmptyString(&r.meta.ClientRequestID, m.ClientRequestID)
-	if method := strings.ToUpper(strings.TrimSpace(m.HTTPMethod)); method != "" {
-		r.httpMethod = method
-		r.meta.HTTPMethod = method
+	r.meta.merge(m)
+	if strings.TrimSpace(m.HTTPMethod) != "" {
+		r.httpMethod = r.meta.HTTPMethod
 	}
-	mergeNonZeroID(&r.meta.UserID, m.UserID)
-	mergeNonZeroID(&r.meta.APIKeyID, m.APIKeyID)
-	mergeNonZeroID(&r.meta.AccountID, m.AccountID)
-	mergeNonZeroID(&r.meta.GroupID, m.GroupID)
-	mergeNonEmptyString(&r.meta.UserEmail, m.UserEmail)
-	mergeNonEmptyString(&r.meta.APIKeyName, m.APIKeyName)
-	mergeNonEmptyString(&r.meta.APIKeyMasked, m.APIKeyMasked)
-	mergeNonEmptyString(&r.meta.AccountName, m.AccountName)
-	mergeNonEmptyString(&r.meta.GroupName, m.GroupName)
-	mergeNonEmptyString(&r.meta.Platform, m.Platform)
-	mergeNonEmptyString(&r.meta.Model, m.Model)
+}
+
+func (base *OpsRequestMeta) merge(m OpsRequestMeta) {
+	mergeNonEmptyString(&base.RequestID, m.RequestID)
+	mergeNonEmptyString(&base.ClientRequestID, m.ClientRequestID)
+	if method := strings.ToUpper(strings.TrimSpace(m.HTTPMethod)); method != "" {
+		base.HTTPMethod = method
+	}
+	mergeNonZeroID(&base.UserID, m.UserID)
+	mergeNonZeroID(&base.APIKeyID, m.APIKeyID)
+	mergeNonZeroID(&base.AccountID, m.AccountID)
+	mergeNonZeroID(&base.GroupID, m.GroupID)
+	mergeNonEmptyString(&base.UserEmail, m.UserEmail)
+	mergeNonEmptyString(&base.APIKeyName, m.APIKeyName)
+	mergeNonEmptyString(&base.APIKeyMasked, m.APIKeyMasked)
+	mergeNonEmptyString(&base.AccountName, m.AccountName)
+	mergeNonEmptyString(&base.GroupName, m.GroupName)
+	mergeNonEmptyString(&base.Platform, m.Platform)
+	mergeNonEmptyString(&base.Model, m.Model)
 	endpointUpdated := false
 	if ep := strings.TrimSpace(m.Endpoint); ep != "" {
-		r.meta.Endpoint = ep
+		base.Endpoint = ep
 		endpointUpdated = true
 	}
 	if cls := strings.TrimSpace(m.EndpointClass); cls != "" {
-		r.meta.EndpointClass = cls
-	} else if endpointUpdated && r.meta.EndpointClass == "" {
-		r.meta.EndpointClass = EndpointClass(r.meta.Endpoint)
+		base.EndpointClass = cls
+	} else if endpointUpdated && base.EndpointClass == "" {
+		base.EndpointClass = EndpointClass(base.Endpoint)
 	}
 }
 
@@ -404,8 +507,10 @@ func (r *OpsRecorder) MarkBodyRead(n, declared int64, status string) {
 	r.bodyStatus = byteStatus(status)
 	r.declared = declared
 	r.addBytes("in_wire", n, status)
+	cls := r.endpointClass()
+	r.windowMax.ObserveBodyBytes(cls, float64(n))
 	if r.metrics.RequestBody != nil {
-		r.metrics.RequestBody.WithLabelValues(EndpointClass(r.endpoint())).Observe(float64(n))
+		r.metrics.RequestBody.WithLabelValues(cls).Observe(float64(n))
 	}
 }
 
@@ -414,6 +519,173 @@ func (r *OpsRecorder) endpoint() string {
 		return r.meta.Endpoint
 	}
 	return r.path
+}
+
+func (r *OpsRecorder) endpointClass() string {
+	if cls := strings.TrimSpace(r.meta.EndpointClass); cls != "" {
+		return boundedEndpointClass(strings.ToLower(cls))
+	}
+	return EndpointClass(r.endpoint())
+}
+
+func boundedEndpointClass(cls string) string {
+	switch cls {
+	case "responses", "chat", "embeddings", "images":
+		return cls
+	default:
+		return "other"
+	}
+}
+
+// MarkFirstContentToken records the first meaningful streaming chunk at request scope.
+func (r *OpsRecorder) MarkFirstContentToken() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.finalized && !r.firstContentTokenMarked {
+		r.firstContentTokenAt = r.now()
+		r.firstContentTokenMarked = true
+	}
+}
+
+// BeginResponse activates one physical send's response for a protocol-only stream.
+func (r *OpsRecorder) BeginResponse(handle *OpsResponse) *OpsResponse {
+	if r == nil {
+		return nil
+	}
+	return r.beginResponse(handle)
+}
+
+// beginResponse binds the decoded body to its physical identity. Only the
+// latest response supplies the status of the cumulative upstream byte count.
+func (r *OpsRecorder) beginResponse(handle *OpsResponse) *OpsResponse {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if handle == nil || handle.owner != r || handle.bodyBound {
+		// A raw second body cannot reuse the first body's protocol signals.
+		handle = &OpsResponse{owner: r}
+	}
+	handle.bodyBound = true
+	if !r.finalized && r.activeResp != handle {
+		r.activeResp = handle
+		if handle.completed && r.abortStage == "" {
+			r.markBytesComplete("resp_upstream")
+		} else if prev, ok := r.bytes["resp_upstream"]; ok {
+			prev.status = "partial"
+			r.bytes["resp_upstream"] = prev
+		}
+	}
+	return handle
+}
+
+// A nil handle selects the active response, including protocol-only streams
+// which have no observed HTTP body. The caller holds r.mu.
+func (r *OpsRecorder) responseLocked(handle *OpsResponse) *OpsResponse {
+	if handle == nil {
+		if r.activeResp == nil {
+			r.activeResp = &OpsResponse{owner: r}
+		}
+		return r.activeResp
+	}
+	if handle.owner != r {
+		return nil
+	}
+	return handle
+}
+
+// MarkResponseComplete records a protocol terminator on the active response.
+func (r *OpsRecorder) MarkResponseComplete() { r.MarkResponseCompleteFor(nil) }
+
+// MarkResponseCompleteFor records a protocol terminator for one physical response.
+func (r *OpsRecorder) MarkResponseCompleteFor(handle *OpsResponse) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finalized || r.abortStage != "" {
+		return
+	}
+	if h := r.responseLocked(handle); h != nil && !h.readErr {
+		h.completed = true
+		if h == r.activeResp {
+			r.markBytesComplete("resp_upstream")
+		}
+	}
+}
+
+func (r *OpsRecorder) ResponseCompleted() bool { return r.ResponseCompletedFor(nil) }
+
+// ResponseCompletedFor reports valid protocol completion for a physical response.
+func (r *OpsRecorder) ResponseCompletedFor(handle *OpsResponse) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if handle == nil {
+		handle = r.activeResp
+	}
+	return handle != nil && handle.owner == r && handle.completed && r.abortStage == ""
+}
+
+// MarkResponseReadError invalidates protocol completion on the active response.
+func (r *OpsRecorder) MarkResponseReadError() { r.MarkResponseReadErrorFor(nil) }
+
+// MarkResponseReadErrorFor invalidates completion for one physical response.
+func (r *OpsRecorder) MarkResponseReadErrorFor(handle *OpsResponse) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finalized {
+		return
+	}
+	if h := r.responseLocked(handle); h != nil {
+		h.readErr = true
+		h.completed = false
+		if prev, ok := r.bytes["resp_upstream"]; ok && h == r.activeResp {
+			prev.status = "partial"
+			r.bytes["resp_upstream"] = prev
+		}
+	}
+}
+
+// ResponseReadErr reports whether the active response had a read error.
+func (r *OpsRecorder) ResponseReadErr() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeResp != nil && r.activeResp.readErr
+}
+
+func (r *OpsRecorder) addResponseBytes(h *OpsResponse, n int64, status string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finalized {
+		return
+	}
+	if h != r.activeResp {
+		// Late readers still contribute bytes, preserving the current status.
+		status = "partial"
+		if prev, ok := r.bytes["resp_upstream"]; ok {
+			status = prev.status
+		}
+	}
+	r.addBytes("resp_upstream", n, status)
+}
+
+func (r *OpsRecorder) completeResponseBytes(h *OpsResponse) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.finalized && h == r.activeResp && !h.readErr {
+		r.markBytesComplete("resp_upstream")
+	}
 }
 
 func (r *OpsRecorder) AddWait(d time.Duration) {
@@ -488,6 +760,10 @@ func (r *OpsRecorder) MarkBytesComplete(direction string) {
 	if r.finalized {
 		return
 	}
+	r.markBytesComplete(direction)
+}
+
+func (r *OpsRecorder) markBytesComplete(direction string) {
 	if r.bytes == nil {
 		r.bytes = make(map[string]byteObservation)
 	}
@@ -504,6 +780,9 @@ func (r *OpsRecorder) addBytes(direction string, n int64, status string) {
 	}
 	if n < 0 {
 		return
+	}
+	if direction == "resp_upstream" && r.activeResp != nil && r.activeResp.completed && r.abortStage == "" && n == 0 && status == "partial" {
+		status = "complete"
 	}
 	status = byteStatus(status)
 	prev, seen := r.bytes[direction]
@@ -649,11 +928,13 @@ type OpsAttempt struct {
 // for response callbacks that may arrive after another send has started.
 // Fields are private and protected by the owning Recorder mutex.
 type OpsResponse struct {
-	attempt                    *OpsAttempt
-	generation                 uint64
-	status                     int
-	headersAt, firstAt, bodyAt time.Time
-	bodyErr                    error
+	owner                         *OpsRecorder
+	bodyBound, completed, readErr bool
+	attempt                       *OpsAttempt
+	generation                    uint64
+	status                        int
+	headersAt, firstAt, bodyAt    time.Time
+	bodyErr                       error
 }
 
 func (a *OpsAttempt) update(fn func(*OpsRecorder)) {
@@ -682,7 +963,7 @@ func (a *OpsAttempt) Sent() *OpsResponse {
 			r.firstSend = now
 		}
 		a.generation++
-		response = &OpsResponse{attempt: a, generation: a.generation}
+		response = &OpsResponse{owner: r, attempt: a, generation: a.generation}
 		a.candidate = response
 	})
 	return response
@@ -776,7 +1057,7 @@ func (a *OpsAttempt) settle(result, reason string, ev FailureEvidence, at time.T
 		m.ModelRequests.WithLabelValues(ModelClass(a.rec.meta.Model), a.result).Inc()
 	}
 	if observeTTFT && a.responseLocked && !a.locked.firstAt.IsZero() && !a.sentAt.IsZero() && m.UpstreamTTFT != nil {
-		m.UpstreamTTFT.WithLabelValues(a.account).Observe(nonnegative(a.locked.firstAt.Sub(a.sentAt)).Seconds())
+		m.UpstreamTTFT.WithLabelValues(a.account, a.rec.endpointClass()).Observe(nonnegative(a.locked.firstAt.Sub(a.sentAt)).Seconds())
 	}
 }
 
@@ -841,16 +1122,38 @@ func (r *OpsRecorder) Finalize(in FinalizeInput) {
 		totalDuration += d
 	}
 	m := r.metrics
-	if m.RequestPhase != nil {
+	cls := r.endpointClass()
+	recordPhases := r.transport != "http" || in.Status != http.StatusSwitchingProtocols
+	if recordPhases {
+		observePhase := func(phase string, d time.Duration) {
+			if m.RequestPhase != nil {
+				m.RequestPhase.WithLabelValues(phase, cls).Observe(d.Seconds())
+			}
+			r.windowMax.ObservePhase(phase, cls, d.Seconds())
+		}
 		for phase, d := range phases {
-			m.RequestPhase.WithLabelValues(phase).Observe(d.Seconds())
+			observePhase(phase, d)
 		}
 		if hasTTFT {
-			m.RequestPhase.WithLabelValues("headers_end").Observe(ttft.Seconds())
+			observePhase("headers_end", ttft)
+		}
+		if m.RequestPhase != nil && m.OpsRecordedRequests != nil {
+			m.OpsRecordedRequests.WithLabelValues(r.transport).Inc()
 		}
 	}
+	var firstContentToken time.Duration
+	if r.firstContentTokenMarked {
+		firstContentToken = nonnegative(boundedTime(r.firstContentTokenAt, r.entry, now).Sub(r.entry))
+		if firstContentToken > totalDuration {
+			firstContentToken = totalDuration
+		}
+		if m.FirstContentToken != nil {
+			m.FirstContentToken.WithLabelValues(cls).Observe(firstContentToken.Seconds())
+		}
+		r.windowMax.ObserveFirstContentToken(cls, firstContentToken.Seconds())
+	}
 	if m.GatewayRequestDuration != nil {
-		m.GatewayRequestDuration.Observe(totalDuration.Seconds())
+		m.GatewayRequestDuration.WithLabelValues(cls).Observe(totalDuration.Seconds())
 	}
 	result, reason := r.requestResult(in, last)
 	if m.GatewayRequests != nil {
@@ -868,16 +1171,24 @@ func (r *OpsRecorder) Finalize(in FinalizeInput) {
 		m.Attempts.WithLabelValues(outcome).Inc()
 	}
 	if r.coverage != nil {
-		complete := true
-		for _, dir := range []string{"in_wire", "req_upstream", "resp_upstream", "resp_downstream"} {
-			if r.bytes[dir].status != "complete" {
-				complete = false
-			}
+		wireComplete := r.bytes["in_wire"].status == "complete"
+		complete := r.bytes["resp_downstream"].status == "complete"
+		if last == nil {
+			complete = complete && (!r.bodyMarked || wireComplete)
+		} else {
+			empty := in.BodyAbsent && !r.bodyMarked && r.abortStage == ""
+			complete = complete && (wireComplete || empty) &&
+				r.bytes["req_upstream"].status == "complete" && r.bytes["resp_upstream"].status == "complete"
 		}
-		r.coverage.Complete(r.coverageToken, CoverageSample{Request: m.RequestPhase != nil, Account: last != nil && last.account != "unknown", Bytes: complete, User: r.meta.UserID != 0 && r.meta.APIKeyID != 0})
+		earlyRejection := last == nil && (in.Status >= 400 || (r.failureResult != "" && r.failureResult != "success"))
+		r.coverage.Complete(&r.coverageToken, CoverageSample{
+			Request: recordPhases && m.RequestPhase != nil, Account: last != nil && last.account != "unknown",
+			Bytes: complete, User: r.meta.UserID != 0 && r.meta.APIKeyID != 0,
+			BodyBytes: (r.bodyMarked && r.bodyStatus == "complete") || (!r.bodyMarked && r.abortStage == "" && (in.BodyAbsent || earlyRejection)),
+		})
 	}
 	if r.sampleSink != nil {
-		value := r.makeSample(in, result, reason, phases, ttft, hasTTFT)
+		value := r.makeSample(in, result, reason, phases, ttft, hasTTFT, firstContentToken)
 		sample = &value
 	}
 }
@@ -1048,12 +1359,9 @@ func sampleMilliseconds(duration time.Duration) *int {
 	}
 	return samplePtr(int(value))
 }
-func (r *OpsRecorder) makeSample(in FinalizeInput, result, reason string, phases map[string]time.Duration, ttft time.Duration, hasTTFT bool) OpsSample {
+func (r *OpsRecorder) makeSample(in FinalizeInput, result, reason string, phases map[string]time.Duration, ttft time.Duration, hasTTFT bool, firstContentToken time.Duration) OpsSample {
 	endpoint := r.endpoint()
-	class := r.meta.EndpointClass
-	if class == "" {
-		class = EndpointClass(endpoint)
-	}
+	class := r.endpointClass()
 	failed := 0
 	for _, attempt := range r.attempts {
 		if attempt.result != "success" {
@@ -1081,6 +1389,9 @@ func (r *OpsRecorder) makeSample(in FinalizeInput, result, reason string, phases
 			sample.UpstreamStatus = samplePtr(r.upstreamStatus)
 		}
 		sample.UpstreamErrorCode = optionalSampleText(r.upstreamErrorCode)
+	}
+	if r.firstContentTokenMarked {
+		sample.FirstContentTokenMs = sampleMilliseconds(firstContentToken)
 	}
 	if hasTTFT {
 		sample.HeadersEndMs = sampleMilliseconds(ttft)

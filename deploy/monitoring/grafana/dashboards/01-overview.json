@@ -262,7 +262,7 @@
             "type": "prometheus",
             "uid": "sub2api-prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(sub2api_gateway_request_duration_seconds_bucket[$__range])))",
+          "expr": "histogram_quantile(0.95, sum(rate(sub2api_gateway_request_duration_seconds{endpoint_class=~\"$endpoint\"}[$__range])))",
           "legendFormat": "P95 总耗时",
           "range": false,
           "instant": true
@@ -338,9 +338,9 @@
     },
     {
       "id": 5,
-      "title": "P95 TTFT",
+      "title": "P95 上游首字节",
       "type": "stat",
-      "description": "最终 attempt 首次发送到尾响应首字节；与 upstream 重叠，不参与段堆叠。无首字节不观察。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。",
+      "description": "从最终 attempt 发出到收到上游响应体首字节。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。",
       "datasource": {
         "type": "prometheus",
         "uid": "sub2api-prometheus"
@@ -358,8 +358,8 @@
             "type": "prometheus",
             "uid": "sub2api-prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(sub2api_request_phase_seconds_bucket{phase=\"headers_end\"}[$__range])))",
-          "legendFormat": "P95 TTFT",
+          "expr": "histogram_quantile(0.95, sum(rate(sub2api_request_phase_seconds{phase=\"headers_end\",endpoint_class=~\"$endpoint\"}[$__range])))",
+          "legendFormat": "P95 上游首字节",
           "range": false,
           "instant": true
         }
@@ -802,7 +802,7 @@
     },
     {
       "id": 10,
-      "title": "链路段耗时占比",
+      "title": "链路段平均耗时",
       "type": "bargauge",
       "description": "当前 $__range 内 6 个互斥链路段平均耗时（sum/count，排除与 upstream 重叠的 headers_end）。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）；`response`（响应传输）段在流式模型请求下主要反映模型持续生成输出的时间，而非单纯网络带宽慢。均值受长流式请求拉高，排查看 02 页 P95。",
       "datasource": {
@@ -811,7 +811,7 @@
       },
       "gridPos": {
         "h": 10,
-        "w": 9,
+        "w": 12,
         "x": 0,
         "y": 6
       },
@@ -822,7 +822,7 @@
             "type": "prometheus",
             "uid": "sub2api-prometheus"
           },
-          "expr": "sum by (phase)(increase(sub2api_request_phase_seconds_sum{phase!=\"headers_end\"}[$__range])) / clamp_min(sum by (phase)(increase(sub2api_request_phase_seconds_count{phase!=\"headers_end\"}[$__range])), 1)",
+          "expr": "sum by (phase)(histogram_sum(increase(sub2api_request_phase_seconds{phase!=\"headers_end\",endpoint_class=~\"$endpoint\"}[$__range]))) / clamp_min(sum by (phase)(histogram_count(increase(sub2api_request_phase_seconds{phase!=\"headers_end\",endpoint_class=~\"$endpoint\"}[$__range]))), 1)",
           "legendFormat": "{{phase}}",
           "range": false,
           "instant": true
@@ -1006,6 +1006,174 @@
     },
     {
       "id": 11,
+      "title": "TTFT 三口径拆解 P95（上游首字节 / 首内容 Token / 响应流传输）",
+      "type": "bargauge",
+      "description": "仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。上游首字节从最终 attempt 发出时起算；首内容 Token 从网关收到请求时起算，包含读体、排队和重试。response 从收到响应头持续到下发结束，流式模型持续生成输出时，这一段可能占总耗时的大部分。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "sub2api-prometheus"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum(rate(sub2api_request_phase_seconds{phase=\"headers_end\",endpoint_class=~\"$endpoint\"}[$__range])))",
+          "legendFormat": "上游首字节 P95",
+          "range": false,
+          "instant": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum(rate(sub2api_first_content_token_seconds{endpoint_class=~\"$endpoint\"}[$__range])))",
+          "legendFormat": "首内容 Token P95（端到端）",
+          "range": false,
+          "instant": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum(rate(sub2api_request_phase_seconds{phase=\"response\",endpoint_class=~\"$endpoint\"}[$__range])))",
+          "legendFormat": "响应流传输 P95 (response)",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "interval": "15s",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 3,
+          "noValue": "无流量",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#3ecf8e",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "上游首字节 P95"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "上游首字节 P95"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "首内容 Token P95（端到端）"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "首内容 Token P95（端到端）"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d4a72c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "响应流传输 P95 (response)"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "响应流传输 P95 (response)"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d9669a"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*未采集.*"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "未采集"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "valueMode": "text",
+        "namePlacement": "left",
+        "showUnfilled": true,
+        "textMode": "value_and_name",
+        "sizing": "manual",
+        "minVizWidth": 8,
+        "minVizHeight": 22,
+        "maxVizHeight": 34,
+        "text": {
+          "valueSize": 13
+        },
+        "legend": {
+          "showLegend": false
+        }
+      }
+    },
+    {
+      "id": 12,
       "title": "失败分类与根因 Top 6",
       "type": "bargauge",
       "description": "近 $__range 内 M-10 HTTP 失败请求按 result 分类汇总与 failure_reason Top 6（已排除 WebSocket 101 升级）；无失败时无数据是健康状态，不是未采集。unknown 长期偏高说明分类缺失。",
@@ -1015,9 +1183,9 @@
       },
       "gridPos": {
         "h": 10,
-        "w": 7,
-        "x": 9,
-        "y": 6
+        "w": 12,
+        "x": 0,
+        "y": 16
       },
       "targets": [
         {
@@ -1562,19 +1730,19 @@
       }
     },
     {
-      "id": 12,
+      "id": 13,
       "title": "数据完整性明细",
       "type": "bargauge",
-      "description": "4 类 M-9 覆盖率（request/account/bytes/user）。<90% 黄；-1 灰=无样本；缺序列不等于健康。",
+      "description": "5 类 M-9 覆盖率（request/account/bytes/user/body_bytes）。低于 90% 显示黄色，-1 表示无样本。",
       "datasource": {
         "type": "prometheus",
         "uid": "sub2api-prometheus"
       },
       "gridPos": {
         "h": 10,
-        "w": 8,
-        "x": 16,
-        "y": 6
+        "w": 12,
+        "x": 12,
+        "y": 16
       },
       "targets": [
         {
@@ -1680,6 +1848,18 @@
           },
           {
             "matcher": {
+              "id": "byName",
+              "options": "body_bytes"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "body_bytes（请求体完整）"
+              }
+            ]
+          },
+          {
+            "matcher": {
               "id": "byRegexp",
               "options": ".*未采集.*"
             },
@@ -1719,10 +1899,10 @@
       }
     },
     {
-      "id": 13,
+      "id": 14,
       "title": "上游账号速览",
       "type": "table",
-      "description": "当前 $__range 内按账号聚合的 Prometheus 上游 attempt QPS、失败率与 P95 TTFT；低样本百分比噪声大。",
+      "description": "当前 $__range 内按账号聚合上游 attempt 的 QPS 与失败率。P95 上游首字节耗时按所选端点类别筛选。",
       "datasource": {
         "type": "prometheus",
         "uid": "sub2api-prometheus"
@@ -1731,7 +1911,7 @@
         "h": 10,
         "w": 14,
         "x": 0,
-        "y": 16
+        "y": 26
       },
       "targets": [
         {
@@ -1764,7 +1944,7 @@
             "type": "prometheus",
             "uid": "sub2api-prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (account, le)(rate(sub2api_upstream_ttft_seconds_bucket[$__range])))",
+          "expr": "histogram_quantile(0.95, sum by (account)(rate(sub2api_upstream_ttft_seconds{endpoint_class=~\"$endpoint\"}[$__range])))",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -1978,7 +2158,7 @@
       ]
     },
     {
-      "id": 14,
+      "id": 15,
       "title": "客户端中断与重试概览",
       "type": "bargauge",
       "description": "当前 $__range 内客户端按阶段中断次数与 attempt 结果分布；区分客户端主动取消、首次成功与重试恢复。",
@@ -1990,7 +2170,7 @@
         "h": 10,
         "w": 10,
         "x": 14,
-        "y": 16
+        "y": 26
       },
       "targets": [
         {
@@ -2192,6 +2372,58 @@
             "value": "http://127.0.0.1:8080"
           }
         ],
+        "hide": 0,
+        "skipUrlSync": false
+      },
+      {
+        "name": "endpoint",
+        "label": "端点类别",
+        "type": "custom",
+        "query": "responses,chat,embeddings,images,other",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "All",
+            "value": "$__all"
+          },
+          {
+            "selected": false,
+            "text": "responses",
+            "value": "responses"
+          },
+          {
+            "selected": false,
+            "text": "chat",
+            "value": "chat"
+          },
+          {
+            "selected": false,
+            "text": "embeddings",
+            "value": "embeddings"
+          },
+          {
+            "selected": false,
+            "text": "images",
+            "value": "images"
+          },
+          {
+            "selected": false,
+            "text": "other",
+            "value": "other"
+          }
+        ],
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
         "hide": 0,
         "skipUrlSync": false
       }

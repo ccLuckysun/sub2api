@@ -867,6 +867,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	if resp == nil || resp.Body == nil {
 		return nil, usage, acc, openAICompatPriorModelAudit{}, errors.New("upstream response body is nil")
 	}
+	streamOps := newOpenAIStreamOps(nil, c)
 	prior := newOpenAICompatPriorModelAudit(account)
 	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
 		prior.record(event)
@@ -968,6 +969,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 							if response.Usage != nil {
 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 							}
+							streamOps.complete(false)
 							outputSlots.fillTerminalOutput(event.Type, response)
 							return response, usage, acc, prior, nil
 						}
@@ -988,6 +990,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			}
 
 			if isOpenAICompatDoneSentinelLine(ev.line) {
+				streamOps.complete(false)
 				return nil, usage, acc, prior, nil
 			}
 			frame, ok := parser.AddLine(ev.line)
@@ -1023,6 +1026,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				if response.Usage != nil {
 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 				}
+				streamOps.complete(false)
 				outputSlots.fillTerminalOutput(event.Type, response)
 				return response, usage, acc, prior, nil
 			}
@@ -1060,6 +1064,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	state.XAIServerSideSearch = account != nil && account.IsGrok()
 	var usage OpenAIUsage
 	responseID := ""
+	streamOps := newOpenAIStreamOps(nil, c)
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
@@ -1146,6 +1151,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// processDataLine handles a single "data: ..." SSE line from upstream.
 	processDataLine := func(payload string) bool {
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
+		if !clientDisconnected {
+			streamOps.content(payload, "")
+		}
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -1281,6 +1289,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 	// finalizeStream sends any remaining Anthropic events and returns the result.
 	finalizeStream := func() (*OpenAIForwardResult, error) {
+		defer func() {
+			if isOpenAIWSTerminalEvent(terminalEventType) {
+				streamOps.complete(clientDisconnected)
+			}
+		}()
 		if streamFailoverErr != nil {
 			return resultWithUsage(), streamFailoverErr
 		}
@@ -1319,7 +1332,12 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			)
 		}
 	}
-	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+	missingTerminalErr := func(sawDone bool) (*OpenAIForwardResult, error) {
+		// [DONE] ends upstream bytes even if the Responses terminal carrying
+		// the final usage is missing.
+		if sawDone {
+			streamOps.complete(clientDisconnected)
+		}
 		if !clientOutputStarted && c.Request.Context().Err() != nil {
 			clientDisconnected = true
 		}
@@ -1352,7 +1370,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		for scanner.Scan() {
 			line := scanner.Text()
 			if isOpenAICompatDoneSentinelLine(line) {
-				return missingTerminalErr()
+				return missingTerminalErr(true)
 			}
 			frame, ok := parser.AddLine(line)
 			if !ok {
@@ -1369,13 +1387,13 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 		if frame, ok := parser.Finish(); ok {
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
-				return missingTerminalErr()
+				return missingTerminalErr(true)
 			}
 			if processFrame(frame) {
 				return finalizeStream()
 			}
 		}
-		return missingTerminalErr()
+		return missingTerminalErr(false)
 	}
 
 	// ── With keepalive: goroutine + channel + select ──
@@ -1436,13 +1454,13 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				// Upstream closed
 				if frame, ok := parser.Finish(); ok {
 					if strings.TrimSpace(frame.Data) == "[DONE]" {
-						return missingTerminalErr()
+						return missingTerminalErr(true)
 					}
 					if processFrame(frame) {
 						return finalizeStream()
 					}
 				}
-				return missingTerminalErr()
+				return missingTerminalErr(false)
 			}
 			if ev.err != nil {
 				openAIBridgeReadError(c, ev.err)
@@ -1453,7 +1471,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			lastDataAt = time.Now()
 			line := ev.line
 			if isOpenAICompatDoneSentinelLine(line) {
-				return missingTerminalErr()
+				return missingTerminalErr(true)
 			}
 			frame, ok := parser.AddLine(line)
 			if !ok {

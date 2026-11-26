@@ -443,7 +443,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
+	contentToken := newForwardContentToken(ctx, c)
 	clientDisconnected := false
+	defer func() { settleForwardStreamDisconnect(ctx, c, clientDisconnected) }()
 	sawTerminalEvent := false
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -557,6 +559,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				markForwardStreamReadError(ctx, c)
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
@@ -574,6 +577,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
+			terminalData := false
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				// Reuse the frame already read by the business loop. A structured
@@ -586,8 +590,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 				observer.ObserveAnthropic([]byte(trimmed))
 				if anthropicStreamEventIsTerminal("", trimmed) {
+					terminalData = true
 					sawTerminalEvent = true
 				}
+				contentToken.anthropicData(trimmed)
 				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
@@ -623,6 +629,10 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				} else {
 					inPartialEvent = true
 				}
+			}
+
+			if terminalData && !clientDisconnected {
+				markForwardResponseComplete(ctx, c, resp.Body)
 			}
 
 		case <-intervalCh:

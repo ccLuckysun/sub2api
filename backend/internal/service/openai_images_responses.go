@@ -1444,6 +1444,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 	usage := OpenAIUsage{}
 	imageCount := 0
 	var imageOutputSizes []string
+	streamOps := newOpenAIStreamOps(nil, c)
 	var firstTokenMs *int
 	emitted := make(map[string]struct{})
 	pendingResults := make([]openAIResponsesImageResult, 0, 1)
@@ -1472,6 +1473,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 		if processDataDone || processDataErr != nil {
 			return
 		}
+		if !clientDisconnected {
+			streamOps.contentBytes(dataBytes, "")
+		}
 		if firstTokenMs == nil {
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
@@ -1489,7 +1493,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 		if gjson.GetBytes(dataBytes, "type").String() == "response.output_text.delta" {
 			appendFallbackText(gjson.GetBytes(dataBytes, "delta").String())
 		}
-		switch gjson.GetBytes(dataBytes, "type").String() {
+		eventType := gjson.GetBytes(dataBytes, "type").String()
+		if eventType == "response.completed" || eventType == "response.failed" {
+			defer func() { streamOps.complete(clientDisconnected) }()
+		}
+		switch eventType {
 		case "response.image_generation_call.partial_image":
 			b64 := strings.TrimSpace(gjson.GetBytes(dataBytes, "partial_image_b64").String())
 			if b64 == "" {

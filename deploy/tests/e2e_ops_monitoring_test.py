@@ -32,6 +32,8 @@ RULES_DIR = ROOT / "deploy/monitoring/prometheus/rules"
 CHAIN_YML = RULES_DIR / "chain.yml"
 SLO_YML = RULES_DIR / "slo.yml"
 INFRA_YML = RULES_DIR / "infra.yml"
+TTFT_YML = RULES_DIR / "ttft.yml"
+RULE_FILES = (SLO_YML, CHAIN_YML, INFRA_YML, TTFT_YML)
 V2_TEST_YML = RULES_DIR / "tests/v2_test.yml"
 MONITORING_RULES_TEST_YML = ROOT / "deploy/tests/monitoring-rules-test.yml"
 MONITORING_V2_DASHBOARD_TEST_PY = ROOT / "deploy/tests/monitoring-v2-dashboard-test.py"
@@ -105,9 +107,12 @@ EXPECTED_CHAIN_ALERTS = frozenset({
     "Sub2apiGatewaySelfError",
     "Sub2apiInstrumentationStalled",
     "Sub2apiMetricCoverageLow",
+    "Sub2apiAccountCoverageLow",
     "Sub2apiClientAbortSpike",
     "Sub2apiDownstreamShortfall",
     "Sub2apiUnknownFailureHigh",
+    "Sub2apiExtremeLatencyTailHigh",
+    "Sub2apiNativeHistogramBucketLimitHit",
 })
 
 
@@ -344,7 +349,7 @@ def extract_backend_failure_reasons() -> set[str]:
 
 def extract_backend_metric_names() -> set[str]:
     src = OPS_METRICS_GO.read_text(encoding="utf-8")
-    return set(re.findall(r'Name:\s*"(sub2api_[a-z0-9_]+)"', src))
+    return set(re.findall(r'(?:Name:\s*|opsHistogramOpts\(\s*)"(sub2api_[a-z0-9_]+)"', src))
 
 
 def extract_frontend_failure_reason_sets() -> tuple[set[str], list[str], dict[str, str], dict[str, str]]:
@@ -590,15 +595,19 @@ class TestTier1MonitoringBaseline(unittest.TestCase):
         stalled_expr = rules["Sub2apiInstrumentationStalled"]["expr"]
         self.assertIn("sub2api_ops_eligible_requests_total", stalled_expr)
         self.assertIn("sub2api_request_phase_seconds_count", stalled_expr)
+        self.assertIn("sub2api_ops_ws_eligible_turns_total", stalled_expr)
+        self.assertIn('sub2api_ops_recorded_requests_total{transport="http"}', stalled_expr)
+        self.assertIn('sub2api_ops_recorded_requests_total{transport="ws"}', stalled_expr)
         self.assertNotIn("sub2api_http_requests_total", stalled_expr)
 
         self.assertIn('sub2api_gateway_requests_total{result="gateway_error"}', rules["Sub2apiGatewaySelfError"]["expr"])
         self.assertIn('sub2api_gateway_requests_total{failure_reason="unknown"}', rules["Sub2apiUnknownFailureHigh"]["expr"])
-        self.assertIn('sub2api_metric_coverage_ratio{kind="account"}', rules["Sub2apiMetricCoverageLow"]["expr"])
+        self.assertIn('sub2api_metric_coverage_ratio{kind=~"request|bytes|body_bytes"}', rules["Sub2apiMetricCoverageLow"]["expr"])
+        self.assertIn('sub2api_metric_coverage_ratio{kind="account"}', rules["Sub2apiAccountCoverageLow"]["expr"])
 
     def test_t1_f15_v2_test_yml_valid_json_and_structure(self) -> None:
         v2_data = load_strict_json(V2_TEST_YML)
-        self.assertEqual(v2_data.get("rule_files"), ["../slo.yml", "../chain.yml", "../infra.yml"])
+        self.assertCountEqual(v2_data["rule_files"], [f"../{path.name}" for path in RULE_FILES])
         self.assertEqual(v2_data.get("evaluation_interval"), "15s")
         tests = v2_data.get("tests", [])
         self.assertGreater(len(tests), 10)
@@ -609,13 +618,9 @@ class TestTier1MonitoringBaseline(unittest.TestCase):
 
     def test_t1_f15_monitoring_rules_test_yml_valid_and_uses_eligible_metric(self) -> None:
         parsed = parse_monitoring_rules_test_yml(MONITORING_RULES_TEST_YML)
-        self.assertEqual(
+        self.assertCountEqual(
             parsed["rule_files"],
-            [
-                "../monitoring/prometheus/rules/slo.yml",
-                "../monitoring/prometheus/rules/chain.yml",
-                "../monitoring/prometheus/rules/infra.yml",
-            ],
+            [f"../monitoring/prometheus/rules/{path.name}" for path in RULE_FILES],
         )
         self.assertEqual(parsed["evaluation_interval"], "15s")
         stalled_tests = [
@@ -628,8 +633,8 @@ class TestTier1MonitoringBaseline(unittest.TestCase):
             self.assertTrue(any("sub2api_ops_eligible_requests_total" in s for s in series_names), t["name"])
             self.assertTrue(any("sub2api_request_phase_seconds_count" in s for s in series_names), t["name"])
 
-    def test_t1_f15_slo_and_infra_rules_valid_json(self) -> None:
-        for path in (SLO_YML, INFRA_YML):
+    def test_t1_f15_slo_infra_and_ttft_rules_valid_json(self) -> None:
+        for path in (SLO_YML, INFRA_YML, TTFT_YML):
             with self.subTest(file=path.name):
                 _, data = load_json_with_leading_comments(path)
                 self.assertTrue(data.get("groups"))
@@ -715,10 +720,13 @@ class TestTier2BoundaryAndCornerCases(unittest.TestCase):
 
     def test_t2_f14_each_latency_panel_individually_verified(self) -> None:
         checks = [
-            ("overview", "ov_p95_total", "sub2api_gateway_request_duration_seconds_bucket", False),
-            ("overview", "ov_ttft", 'sub2api_request_phase_seconds_bucket{phase="headers_end"}', False),
-            ("overview", "ov_share", 'sub2api_request_phase_seconds_sum{phase!="headers_end"}', True),
-            ("nodes-chain", "nc_phase_p95", 'sub2api_request_phase_seconds_bucket{phase!="headers_end"}', True),
+            ("overview", "ov_p95_total", "sub2api_gateway_request_duration_seconds{", False),
+            ("overview", "ov_ttft", 'sub2api_request_phase_seconds{phase="headers_end"', False),
+            ("overview", "ov_share", 'histogram_sum(increase(sub2api_request_phase_seconds{phase!="headers_end"', True),
+            ("overview", "ov_ttft_split", "sub2api_first_content_token_seconds{", True),
+            ("nodes-chain", "nc_phase_p95", 'sub2api_request_phase_seconds{phase!="headers_end"', True),
+            ("nodes-chain", "nc_phase_max", 'sub2api_request_phase_max_seconds{phase!="headers_end"', True),
+            ("nodes-chain", "nc_tail_over_300s", 'histogram_fraction(300, +Inf,', True),
         ]
         for dash_id, pid, expected_metric, needs_streaming_note in checks:
             with self.subTest(panel=pid):
@@ -734,6 +742,7 @@ class TestTier2BoundaryAndCornerCases(unittest.TestCase):
                 self.assertTrue(any(expected_metric in e for e in exprs), (pid, exprs))
                 for e in exprs:
                     self.assertNotIn("sub2api_ws_", e)
+                    self.assertIn('endpoint_class=~"$endpoint"', e)
 
     def test_t2_f14_all_http_and_overview_panels_isolated_from_ws_metrics(self) -> None:
         for panel in self.dashes["overview"]["panels"]:
@@ -787,6 +796,11 @@ class TestTier2BoundaryAndCornerCases(unittest.TestCase):
         for dash_id, dash in self.dashes.items():
             with self.subTest(dashboard=dash_id):
                 _check_non_overlapping_grid(dash["panels"])
+                row_widths: dict[int, int] = {}
+                for panel in dash["panels"]:
+                    pos = panel["gridPos"]
+                    row_widths[pos["y"]] = row_widths.get(pos["y"], 0) + pos["w"]
+                self.assertEqual(set(row_widths.values()), {24}, row_widths)
 
     # --- F15 (5 boundary checks) ---
 
@@ -818,19 +832,17 @@ class TestTier2BoundaryAndCornerCases(unittest.TestCase):
                         f"Unexpected sub2api_http_requests_total in Sub2apiInstrumentationStalled group {name!r}",
                     )
 
-    def test_t2_f15_v2_test_ws101_non_firing_regressions_cover_all_four_alerts(self) -> None:
+    def test_t2_f15_v2_test_ws101_non_firing_regressions_cover_split_coverage_alerts(self) -> None:
         ws_groups = [
             grp for grp in self.v2_data.get("tests", [])
-            if any(
-                "101" in s.get("series", "") or "ws" in grp.get("name", "").lower() or "101" in grp.get("name", "").lower()
-                for s in grp.get("input_series", [])
-            )
+            if any('status_code="101"' in s["series"] for s in grp["input_series"])
         ]
         self.assertTrue(ws_groups, "v2_test.yml must contain WS-101 regression test group(s)")
         required_non_firing = (
             "Sub2apiGatewaySelfError",
             "Sub2apiUnknownFailureHigh",
             "Sub2apiMetricCoverageLow",
+            "Sub2apiAccountCoverageLow",
             "Sub2apiInstrumentationStalled",
         )
         for alert_name in required_non_firing:
@@ -866,7 +878,7 @@ class TestTier2BoundaryAndCornerCases(unittest.TestCase):
     def test_t2_f15_monitoring_rules_test_yml_includes_ws101_and_4xx_regressions(self) -> None:
         ws_groups = [
             t for t in self.rules_test_data["tests"]
-            if "ws" in t["name"].lower() or "101" in t["name"].lower()
+            if any('status_code="101"' in s["series"] for s in t["input_series"])
         ]
         self.assertTrue(ws_groups, "monitoring-rules-test.yml should include WS-101 regression test")
         ws_alerts = {
@@ -878,6 +890,7 @@ class TestTier2BoundaryAndCornerCases(unittest.TestCase):
             "Sub2apiInstrumentationStalled",
             "Sub2apiGatewaySelfError",
             "Sub2apiMetricCoverageLow",
+            "Sub2apiAccountCoverageLow",
             "Sub2apiUnknownFailureHigh",
         ):
             self.assertIn(alert_name, ws_alerts)
@@ -955,11 +968,12 @@ class TestTier3CrossFeatureParity(unittest.TestCase):
 
     def test_t3_prometheus_rules_and_test_suites_parity(self) -> None:
         all_defined_alerts: set[str] = set()
-        for path in (SLO_YML, CHAIN_YML, INFRA_YML):
+        for path in RULE_FILES:
             _, data = load_json_with_leading_comments(path)
             for grp in data["groups"]:
                 for rule in grp["rules"]:
-                    all_defined_alerts.add(rule["alert"])
+                    if rule.get("alert"):
+                        all_defined_alerts.add(rule["alert"])
 
         v2_data = load_strict_json(V2_TEST_YML)
         for grp in v2_data["tests"]:
@@ -1074,7 +1088,7 @@ class TestTier4EndToEndMonitoringPipeline(unittest.TestCase):
 
         if promtool:
             for args in (
-                [promtool, "check", "rules", str(SLO_YML), str(CHAIN_YML), str(INFRA_YML)],
+                [promtool, "check", "rules", *map(str, RULE_FILES)],
                 [promtool, "test", "rules", str(V2_TEST_YML)],
                 [promtool, "test", "rules", str(MONITORING_RULES_TEST_YML)],
             ):
@@ -1090,7 +1104,7 @@ class TestTier4EndToEndMonitoringPipeline(unittest.TestCase):
             "prom/prometheus:v3.16.0",
         ]
         for args in (
-            base + ["check", "rules", "/deploy/monitoring/prometheus/rules/slo.yml", "/deploy/monitoring/prometheus/rules/chain.yml", "/deploy/monitoring/prometheus/rules/infra.yml"],
+            base + ["check", "rules", *(f"/deploy/monitoring/prometheus/rules/{p.name}" for p in RULE_FILES)],
             base + ["test", "rules", "/deploy/monitoring/prometheus/rules/tests/v2_test.yml"],
             base + ["test", "rules", "/deploy/tests/monitoring-rules-test.yml"],
             [sys.executable, "-B", str(MONITORING_V2_DASHBOARD_TEST_PY)],

@@ -616,6 +616,20 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}, nil
 }
 
+// A standalone [DONE] bypasses the event/data pair parser.
+func nextAnthropicCompatObservedLine(stream *anthropicCompatStream, c *gin.Context) (string, bool) {
+	line, ok := stream.nextLine()
+	if !ok && stream.readErr != nil && !errors.Is(stream.readErr, io.EOF) {
+		markForwardStreamReadError(nil, c)
+	}
+	if ok && stream.sawTerminal && !stream.clientDisconnected {
+		if data, found := extractAnthropicSSEDataLine(line); found && strings.TrimSpace(data) == "[DONE]" {
+			markForwardResponseComplete(nil, c, stream.body)
+		}
+	}
+	return line, ok
+}
+
 // handleResponsesStreamingResponse reads Anthropic SSE events from upstream,
 // converts each to Responses SSE events, and writes them to the client.
 func (s *GatewayService) handleResponsesStreamingResponse(
@@ -645,11 +659,13 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 	var usage ClaudeUsage
 	var firstTokenMs *int
+	contentToken := newForwardContentToken(nil, c)
 	firstChunk := true
 	writerSizeBeforeStream := c.Writer.Size()
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses", requestID)
 	defer stream.stop()
+	defer func() { settleForwardStreamDisconnect(nil, c, stream.clientDisconnected) }()
 
 	resultWithUsage := func() *ForwardResult {
 		return &ForwardResult{
@@ -671,6 +687,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
+		contentToken.anthropicEvent(event)
 		if firstChunk {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
@@ -753,7 +770,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// Read Anthropic SSE events
 	for {
-		line, ok := stream.nextLine()
+		line, ok := nextAnthropicCompatObservedLine(stream, c)
 		if !ok {
 			break
 		}
@@ -763,7 +780,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 
 		// Read data line
-		dataLine, ok := stream.nextLine()
+		dataLine, ok := nextAnthropicCompatObservedLine(stream, c)
 		if !ok {
 			break
 		}
@@ -788,6 +805,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			break
 		}
 		processEvent(&event)
+		if event.Type == "message_stop" && !stream.clientDisconnected {
+			markForwardResponseComplete(nil, c, resp.Body)
+		}
 	}
 
 	return finalizeStream()

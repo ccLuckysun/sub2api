@@ -46,13 +46,16 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
+	contentToken := newForwardContentToken(ctx, c)
 	clientDisconnected := false
+	defer func() { settleForwardStreamDisconnect(ctx, c, clientDisconnected) }()
 
 	// Bedrock EventStream 使用 application/vnd.amazon.eventstream 二进制格式。
 	// 每个帧结构：total_length(4) + headers_length(4) + prelude_crc(4) + headers + payload + message_crc(4)
 	// 但更实用的方式是使用行扫描找 JSON chunks，因为 Bedrock 的响应在二进制帧中。
 	// 我们使用 EventStream decoder 来正确解析。
-	decoder := newBedrockEventStreamDecoder(resp.Body)
+	upstreamBody := observeForwardStreamBody(ctx, c, resp.Body)
+	decoder := newBedrockEventStreamDecoder(upstreamBody)
 
 	type decodeEvent struct {
 		payload []byte
@@ -116,12 +119,19 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 				queueBudget.release(len(ev.payload))
 			}
 			if !ok {
+				if !decoder.cleanEOF {
+					// An EOF immediately after a prelude is a truncated frame.
+					markForwardStreamReadError(ctx, c)
+				} else if !clientDisconnected {
+					markForwardResponseComplete(ctx, c, upstreamBody)
+				}
 				if !clientDisconnected {
 					flusher.Flush()
 				}
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				markForwardStreamReadError(ctx, c)
 				if clientDisconnected {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
 				}
@@ -137,6 +147,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 				continue
 			}
 
+			contentToken.anthropicData(string(sseData))
 			if firstTokenMs == nil {
 				ms := int(time.Since(startTime).Milliseconds())
 				firstTokenMs = &ms
@@ -247,7 +258,8 @@ func transformBedrockInvocationMetrics(data []byte) []byte {
 //	[payload: variable]
 //	[message_crc: 4 bytes]
 type bedrockEventStreamDecoder struct {
-	reader *bufio.Reader
+	reader   *bufio.Reader
+	cleanEOF bool // Published to the consumer by close(events) after Decode returns.
 }
 
 // AWS EventStream 协议上限（与 AWS SDK 的 eventstream 解码器一致）。帧长度来自
@@ -269,6 +281,7 @@ func (d *bedrockEventStreamDecoder) Decode() ([]byte, error) {
 		// 读取 prelude: total_length(4) + headers_length(4) + prelude_crc(4) = 12 bytes
 		prelude := make([]byte, 12)
 		if _, err := io.ReadFull(d.reader, prelude); err != nil {
+			d.cleanEOF = err == io.EOF
 			return nil, err
 		}
 

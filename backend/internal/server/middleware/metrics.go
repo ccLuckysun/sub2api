@@ -58,9 +58,13 @@ func newMetricsHandler(metrics *monitoring.Metrics) gin.HandlerFunc {
 		defer metrics.RequestsInFlight.Dec()
 
 		opsEligible := isOpsGatewayRoute(c)
+		if _, upgrade := opsWSUpgradeEndpoint(c); upgrade {
+			ctx := monitoring.WithOpsWSEligibleTurnCounter(c.Request.Context(), metrics.OpsWSEligibleTurnsTotal)
+			c.Request = c.Request.WithContext(ctx)
+		}
 		start := time.Now()
 		defer func() {
-			if opsEligible {
+			if opsEligible && c.Writer.Status() != http.StatusSwitchingProtocols {
 				metrics.OpsEligibleRequestsTotal.Inc()
 			}
 			route := c.FullPath()

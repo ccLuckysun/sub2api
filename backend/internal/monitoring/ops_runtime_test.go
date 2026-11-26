@@ -46,6 +46,10 @@ func TestConfiguredRegistryV2SharedExposition(t *testing.T) {
 		"sub2api_gateway_requests_total",
 		"sub2api_upstream_ttft_seconds",
 		"sub2api_gateway_request_duration_seconds",
+		"sub2api_first_content_token_seconds",
+		"sub2api_request_phase_max_seconds",
+		"sub2api_request_body_max_bytes",
+		"sub2api_first_content_token_max_seconds",
 		"sub2api_app_db_connections",
 		"sub2api_app_redis_up",
 		"sub2api_app_accounts_active",
@@ -113,10 +117,10 @@ func TestOpsRuntimeLifecycleAndIdleFlush(t *testing.T) {
 	token := r.Coverage.Entry()
 	clock.at(60000)
 	ticks <- clock.now()
-	require.Eventually(t, func() bool { return testutil.ToFloat64(m.Coverage.WithLabelValues("request")) == 0 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return testutil.ToFloat64(m.Coverage.WithLabelValues("request")) == -1 }, time.Second, time.Millisecond)
 	r.Coverage.Complete(token, CoverageSample{Request: true})
 	require.Equal(t, 1.0, testutil.ToFloat64(m.Coverage.WithLabelValues("request")))
-	clock.at(120000)
+	clock.at(600000)
 	ticks <- clock.now()
 	require.Eventually(t, func() bool { return testutil.ToFloat64(m.Coverage.WithLabelValues("request")) == -1 }, time.Second, time.Millisecond)
 	var wg sync.WaitGroup

@@ -52,10 +52,16 @@ func TestGatewayCompatForwardOpsMatrix(t *testing.T) {
 					reg := prometheus.NewRegistry()
 					metrics, err := monitoring.NewOpsMetrics(reg)
 					require.NoError(t, err)
+					route := "/v1/messages"
+					if path == "chat" {
+						route = "/v1/chat/completions"
+					} else if path == "responses" {
+						route = "/v1/responses"
+					}
 					ctx := context.Background()
 					var rec *monitoring.OpsRecorder
 					if enabled {
-						ctx, rec = monitoring.BeginGatewayRequest(ctx, "/v1/messages", metrics)
+						ctx, rec = monitoring.BeginGatewayRequest(ctx, route, metrics)
 						rec.AttachMeta(monitoring.OpsRequestMeta{Model: model})
 						rec.MarkBodyRead(int64(len(input)), int64(len(input)), "complete")
 						rec.AddBytes("req_decoded", int64(len(input)), "complete")
@@ -66,7 +72,7 @@ func TestGatewayCompatForwardOpsMatrix(t *testing.T) {
 						downstream = &compatOpsFailWriter{writer}
 					}
 					c, _ := gin.CreateTestContext(downstream)
-					c.Request = httptest.NewRequest("POST", "/v1/messages", strings.NewReader(input)).WithContext(ctx)
+					c.Request = httptest.NewRequest("POST", route, strings.NewReader(input)).WithContext(ctx)
 					c.Request.Header.Set("X-Ops-Test", "preserved")
 					account := newAnthropicAPIKeyAccountForTest()
 					if path != "passthrough" {
@@ -191,6 +197,7 @@ func TestGatewayCompatForwardOpsMatrix(t *testing.T) {
 					}
 					require.Len(t, upstream.requests, physical)
 					rec.AddBytes("resp_downstream", int64(writer.Body.Len()), "complete")
+					rec.MarkFinish()
 					rec.Finalize(monitoring.FinalizeInput{Status: writer.Code})
 					all = forwardOpsGather(t, reg)
 					require.Equal(t, count, forwardOpsCounter(all, "sub2api_upstream_requests_total"))
@@ -250,6 +257,7 @@ func TestGatewayCompatForwardOpsMatrix(t *testing.T) {
 					}
 					ttft := uint64(0)
 					for _, m := range all["sub2api_upstream_ttft_seconds"] {
+						require.Equal(t, monitoring.EndpointClass(route), m.labels["endpoint_class"])
 						ttft += m.count
 					}
 					wantTTFT := uint64(0)
@@ -260,6 +268,7 @@ func TestGatewayCompatForwardOpsMatrix(t *testing.T) {
 					require.EqualValues(t, 1, all["sub2api_request_body_bytes"][0].count)
 					phases := 0
 					for _, m := range all["sub2api_request_phase_seconds"] {
+						require.Equal(t, monitoring.EndpointClass(route), m.labels["endpoint_class"])
 						if m.labels["phase"] != "headers_end" {
 							phases++
 							require.EqualValues(t, 1, m.count)
@@ -267,6 +276,11 @@ func TestGatewayCompatForwardOpsMatrix(t *testing.T) {
 						}
 					}
 					require.Equal(t, 6, phases)
+					if scenario == "SSE" {
+						requireForwardContentTiming(t, all, monitoring.EndpointClass(route))
+					} else if !clientStream {
+						require.Empty(t, all["sub2api_first_content_token_seconds"])
+					}
 					t.Logf("physical=%d M4/M5=%v result=%s/%s M11=%d", physical, count, wantResult, wantReason, ttft)
 				}
 			})

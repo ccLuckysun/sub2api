@@ -131,7 +131,8 @@ docker run --rm --network none \
   --entrypoint promtool prom/prometheus:v3.16.0 check config /m/prometheus.yml
 docker run --rm --network none -v "$PWD/deploy/monitoring:/m:ro" \
   --entrypoint promtool prom/prometheus:v3.16.0 check rules \
-  /m/prometheus/rules/slo.yml /m/prometheus/rules/chain.yml /m/prometheus/rules/infra.yml
+  /m/prometheus/rules/slo.yml /m/prometheus/rules/chain.yml /m/prometheus/rules/infra.yml \
+  /m/prometheus/rules/ttft.yml
 docker run --rm --network none -v "$PWD/deploy:/deploy:ro" \
   --entrypoint promtool prom/prometheus:v3.16.0 test rules /deploy/tests/monitoring-rules-test.yml
 python3 deploy/monitoring/grafana/build-dashboards.py --check
@@ -150,7 +151,7 @@ docker compose --env-file deploy/.env --env-file deploy/monitoring.env \
 check config /m/prometheus.yml
   SUCCESS: 3 rule files found
   SUCCESS: /m/prometheus.yml is valid prometheus config file syntax
-check rules slo.yml chain.yml infra.yml
+check rules slo.yml chain.yml infra.yml ttft.yml
   SUCCESS: 2 rules found / 8 rules found / 8 rules found
 Processing test file: /m/prometheus/rules/tests/v2_test.yml
   SUCCESS

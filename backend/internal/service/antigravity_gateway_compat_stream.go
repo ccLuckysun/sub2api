@@ -113,6 +113,7 @@ type antigravityCompatStreamSession struct {
 	usage                       *ClaudeUsage
 	pendingEvents               []apicompat.AnthropicStreamEvent
 	firstTokenMs                *int
+	contentToken                forwardContentToken
 	startTime                   time.Time
 	meaningfulData              bool
 	preContentKeepaliveSent     bool
@@ -237,6 +238,7 @@ func (s *antigravityCompatStreamSession) emitOrBuffer(event apicompat.AnthropicS
 	s.meaningfulData = true
 	ms := int(time.Since(s.startTime).Milliseconds())
 	s.firstTokenMs = &ms
+	s.contentToken.markIf(nil)
 	for i := range s.pendingEvents {
 		s.adapter.Emit(&s.pendingEvents[i], s.writer)
 	}
@@ -335,6 +337,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 	}
 
 	writer := newAntigravityClientWriter(c.Writer, flusher, prefix)
+	defer func() { settleForwardStreamDisconnect(nil, c, writer.Disconnected()) }()
 	writer.beforeFirstWrite = func() {
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
@@ -343,9 +346,11 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 		c.Status(http.StatusOK)
 	}
 	session := newAntigravityCompatStreamSession(originalModel, startTime, adapter, writer)
+	session.contentToken = newForwardContentToken(nil, c)
 	session.preContentKeepaliveSent = IsResponseCommitted(c) && c.Writer.Written()
 	session.preContentKeepaliveInterval = interval
-	events, stopScanner, maxLineSize, queueBudget := s.startAntigravityCompatScanner(resp.Body)
+	upstreamBody := observeForwardStreamBody(nil, c, resp.Body)
+	events, stopScanner, maxLineSize, queueBudget := s.startAntigravityCompatScanner(upstreamBody)
 	defer stopScanner()
 
 	timeout := s.antigravityCompatStreamTimeout()
@@ -398,10 +403,13 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithTiming(
 				return session.finish()
 			}
 			if event.err != nil {
+				markForwardStreamReadError(nil, c)
 				return s.handleAntigravityCompatReadError(c, session, event.err, maxLineSize, prefix)
 			}
 			resetAntigravityCompatTimer(timeoutTimer, timeout)
-			s.observeAntigravityGeminiSSELine(c, event.line)
+			if s.observeAntigravityGeminiSSELine(c, event.line) && !writer.Disconnected() {
+				markForwardResponseComplete(nil, c, upstreamBody)
+			}
 			session.consume(event.line)
 
 		case <-timeoutCh:

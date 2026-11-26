@@ -25,6 +25,15 @@ alerting:
 
 scrape_configs:
   - job_name: sub2api
+    scrape_native_histograms: true
+    # 过渡期保留老经典桶 >= 14 天，确保回滚与过渡规则兼容；收尾期改为 false
+    always_scrape_classic_histograms: true
+    native_histogram_bucket_limit: 200
+    scrape_protocols:
+      - PrometheusProto
+      - OpenMetricsText1.0.0
+      - OpenMetricsText0.0.1
+      - PrometheusText0.0.4
     # targets 用 Compose 服务名（网内 DNS）：服务 key 为 sub2api，
     # 与容器名 sub2api-dev 不同——compose 网络内 DNS 记录的是服务名。
     # 9091 为独立内部指标端口，不映射宿主机。

@@ -20,7 +20,12 @@ type OpsObservation interface {
 // function. ObserveHTTPRequest installs both entry points together. Repeating
 // this wrapper on the same request body is a no-op, never a second counter.
 func ObserveRequestBody(rec *OpsRecorder, body io.ReadCloser) io.ReadCloser {
-	if body == nil || rec == nil {
+	if rec == nil {
+		return body
+	}
+	if body == nil || body == http.NoBody {
+		// Preserve the transport's no-body sentinel and record a known empty send.
+		safeBodyObserve(func() { rec.AddBytes("req_upstream", 0, "complete") })
 		return body
 	}
 	if observed, ok := body.(OpsObservation); ok && observed.OpsObservationDirection() == "req_upstream" {
@@ -66,11 +71,14 @@ func ObserveResponseBody(rec *OpsRecorder, attempt *OpsAttempt, handle *OpsRespo
 	if observed, ok := body.(OpsObservation); ok && observed.OpsObservationDirection() == "resp_upstream" {
 		return body
 	}
+	handle = rec.beginResponse(handle)
 	return &opsHTTPBody{body: body, direction: "resp_upstream", handle: handle,
-		add:       func(n int64, status string) { rec.AddBytes("resp_upstream", n, status) },
-		complete:  func() { rec.MarkBytesComplete("resp_upstream") },
-		firstByte: func() { attempt.NoteFirstByteFor(handle) },
-		done:      func(err error) { attempt.BodyDoneFor(handle, err) },
+		add:        func(n int64, status string) { rec.addResponseBytes(handle, n, status) },
+		complete:   func() { rec.completeResponseBytes(handle) },
+		isComplete: func() bool { return rec.ResponseCompletedFor(handle) },
+		readErr:    func() { rec.MarkResponseReadErrorFor(handle) },
+		firstByte:  func() { attempt.NoteFirstByteFor(handle) },
+		done:       func(err error) { attempt.BodyDoneFor(handle, err) },
 	}
 }
 
@@ -95,6 +103,8 @@ type opsHTTPBody struct {
 	terminal, first, eof bool
 	add                  func(int64, string)
 	complete             func()
+	isComplete           func() bool
+	readErr              func()
 	firstByte            func()
 	done                 func(error)
 }
@@ -132,6 +142,9 @@ func (b *opsHTTPBody) Read(p []byte) (int, error) {
 			}
 		case err != nil:
 			b.terminal = true
+			if b.readErr != nil {
+				safeBodyObserve(b.readErr)
+			}
 			if n == 0 {
 				safeBodyObserve(func() { b.add(0, "partial") })
 			}
@@ -149,6 +162,19 @@ func (b *opsHTTPBody) Close() error {
 	defer b.mu.Unlock()
 	if !b.terminal {
 		b.terminal = true
+		if err != nil && b.readErr != nil {
+			safeBodyObserve(b.readErr)
+		}
+		if err == nil && b.isComplete != nil {
+			safeBodyObserve(func() { b.eof = b.isComplete() })
+		}
+		if b.eof {
+			safeBodyObserve(b.complete)
+			if b.done != nil {
+				safeBodyObserve(func() { b.done(nil) })
+			}
+			return err
+		}
 		safeBodyObserve(func() { b.add(0, "partial") })
 		if b.done != nil {
 			terminalErr := err

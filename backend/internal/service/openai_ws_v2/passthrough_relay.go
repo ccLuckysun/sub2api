@@ -87,6 +87,8 @@ type RelayOptions struct {
 	BeforeRelayCancel               func(exit RelayExit)
 	ReadClientFrame                 func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
 	OnTrace                         func(event RelayTraceEvent)
+	// ObserveStreamEvent runs on the upstream reader before legacy token timing.
+	ObserveStreamEvent func(eventType string, message []byte)
 	// IsFirstTokenEvent decides which upstream event marks the first token.
 	// Nil keeps the built-in delta-based rule.
 	IsFirstTokenEvent func(eventType string, message []byte) bool
@@ -119,6 +121,7 @@ type relayState struct {
 	turnTimingByID          map[string]*relayTurnTiming
 	activeTurn              *relayTurnTiming
 	pendingBareError        *observedUpstreamEvent
+	observeStreamEvent      func(eventType string, message []byte)
 	isFirstTokenEvent       func(eventType string, message []byte) bool
 }
 
@@ -185,7 +188,11 @@ func Relay(
 		firstMessageType = coderws.MessageText
 	}
 	startAt := nowFn()
-	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent}
+	state := &relayState{
+		requestModel:       result.RequestModel,
+		isFirstTokenEvent:  options.IsFirstTokenEvent,
+		observeStreamEvent: options.ObserveStreamEvent,
+	}
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
@@ -772,6 +779,9 @@ func observeUpstreamMessage(
 	}
 	now := nowFn()
 
+	if state.observeStreamEvent != nil {
+		state.observeStreamEvent(eventType, message)
+	}
 	if state.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
 		ms := int(now.Sub(startAt).Milliseconds())
 		if ms >= 0 {

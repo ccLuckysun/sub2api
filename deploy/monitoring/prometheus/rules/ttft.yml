@@ -1,0 +1,34 @@
+{
+  "groups": [
+    {
+      "name": "sub2api-ttft",
+      "interval": "30s",
+      "rules": [
+        {
+          "record": "sub2api:ttft_upstream_first_byte:p95_10m",
+          "expr": "histogram_quantile(0.95, sum by (endpoint_class)(rate(sub2api_request_phase_seconds{phase=\"headers_end\"}[10m])))"
+        },
+        {
+          "record": "sub2api:ttft_upstream_first_byte:p99_1h",
+          "expr": "histogram_quantile(0.99, sum by (endpoint_class)(rate(sub2api_request_phase_seconds{phase=\"headers_end\"}[1h])))"
+        },
+        {
+          "record": "sub2api:ttft_first_content_token:p95_10m",
+          "expr": "histogram_quantile(0.95, sum by (endpoint_class)(rate(sub2api_first_content_token_seconds[10m])))"
+        },
+        {
+          "record": "sub2api:ttft_first_content_token:p99_1h",
+          "expr": "histogram_quantile(0.99, sum by (endpoint_class)(rate(sub2api_first_content_token_seconds[1h])))"
+        },
+        {
+          "record": "sub2api:response_stream:p95_10m",
+          "expr": "histogram_quantile(0.95, sum by (endpoint_class)(rate(sub2api_request_phase_seconds{phase=\"response\"}[10m])))"
+        },
+        {
+          "record": "sub2api:response_stream:p99_1h",
+          "expr": "histogram_quantile(0.99, sum by (endpoint_class)(rate(sub2api_request_phase_seconds{phase=\"response\"}[1h])))"
+        }
+      ]
+    }
+  ]
+}

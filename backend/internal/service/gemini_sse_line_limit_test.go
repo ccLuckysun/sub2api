@@ -38,7 +38,7 @@ func TestGeminiStreamsRejectOversizedUpstreamLines(t *testing.T) {
 			return err
 		},
 		"collector": func(_ *gin.Context, resp *http.Response) error {
-			_, _, _, err := collectGeminiSSEObserved(cfg, resp.Body, false, nil)
+			_, _, _, err := collectGeminiSSEObserved(nil, cfg, resp.Body, false, nil)
 			return err
 		},
 	}

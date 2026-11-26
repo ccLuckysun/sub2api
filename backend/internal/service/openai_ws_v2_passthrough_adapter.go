@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
@@ -19,6 +20,160 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
+
+// Both relay directions share the current turn. Serialize send accounting with
+// response observation: a fast upstream may reply before WriteFrame returns.
+type openAIWSPassthroughTurnOps struct {
+	mu             sync.Mutex
+	tracker        *OpenAIWSTurnTracker
+	turn           int
+	client         *gin.Context
+	account        *Account
+	stream         openAIStreamOps
+	attempt        *monitoring.OpsAttempt
+	status         int
+	deliveredError bool
+	firstByte      bool
+	streaming      bool
+	closed         bool
+}
+
+func (t *openAIWSPassthroughTurnOps) begin(payload []byte, model string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return
+	}
+	t.turn++
+	ctx, rec := t.tracker.EnsureTurn(t.client, t.turn, model, len(payload))
+	t.stream = openAIStreamOps{ctx: ctx, rec: rec}
+	t.deliveredError = false
+	if rec == nil {
+		return
+	}
+	observeForwardOps(func() {
+		t.streaming = openAIWSPayloadBoolFromRaw(payload, "stream", true)
+		t.status = 0
+		rec.MergeMeta(monitoring.OpsRequestMeta{Platform: t.account.Platform, AccountID: t.account.ID, AccountName: t.account.Name})
+		t.firstByte = false
+	})
+}
+
+func (t *openAIWSPassthroughTurnOps) received(message []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stream.rec == nil {
+		return
+	}
+	observeForwardOps(func() {
+		event := gjson.GetBytes(message, "type").String()
+		if !t.firstByte {
+			t.attempt.NoteHeaders(http.StatusOK)
+			t.attempt.UseResponse()
+			t.attempt.NoteFirstByte()
+			t.firstByte = true
+		}
+		t.stream.rec.AddBytes("resp_upstream", int64(len(message)), "partial")
+		if t.streaming {
+			t.stream.contentBytes(message, event)
+		}
+		if event == "response.failed" || event == "error" {
+			t.status = openAIWSRejectedFieldRetryHTTPStatus(message)
+		}
+	})
+}
+
+func (t *openAIWSPassthroughTurnOps) delivered(message []byte, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	observeWSDownstreamWrite(t.stream.rec, len(message), err)
+	if err != nil {
+		return
+	}
+	if gjson.GetBytes(message, "type").String() == "error" {
+		// The relay waits for a possible response.failed before settling a bare error.
+		t.deliveredError = true
+		return
+	}
+	if openAIWSPassthroughIsTerminalOutput(message) {
+		t.stream.complete(false)
+		t.finishLocked(nil)
+	}
+}
+
+func (t *openAIWSPassthroughTurnOps) finishBareError() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.deliveredError {
+		t.stream.complete(t.stream.rec.ClientAborted())
+		t.finishLocked(nil)
+	}
+}
+
+func (t *openAIWSPassthroughTurnOps) finishLocked(err error) {
+	rec := t.stream.rec
+	if t.attempt != nil {
+		observeForwardOps(func() {
+			t.attempt.BodyDoneFor(t.stream.handle, err)
+			if err != nil || t.status >= 400 || rec.ClientAborted() {
+				ops := compatForwardOps{rec: rec, attempt: t.attempt, account: t.account}
+				status := t.status
+				if err != nil && !rec.ClientAborted() {
+					status = openAIWSTurnStatus(err, status)
+				}
+				ops.fail(err, "body", status, "", rec.ClientAborted())
+			} else {
+				t.attempt.Done("success", "", monitoring.FailureEvidence{})
+			}
+		})
+	}
+	if !t.tracker.IsRetryableFailover(err) {
+		t.tracker.FinalizeTurn(err, t.status)
+	}
+	t.stream = openAIStreamOps{}
+	t.attempt = nil
+}
+
+func (t *openAIWSPassthroughTurnOps) finishResidual(err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closed = true
+	if t.stream.ctx == nil {
+		return
+	}
+	if err == nil && t.status < 400 {
+		err = errors.New("websocket closed before terminal response")
+	}
+	t.finishLocked(err)
+}
+
+type openAIWSObservedFrameConn struct {
+	openaiwsv2.FrameConn
+	turns *openAIWSPassthroughTurnOps
+}
+
+func (c *openAIWSObservedFrameConn) ReadFrame(ctx context.Context) (coderws.MessageType, []byte, error) {
+	typ, msg, err := c.FrameConn.ReadFrame(ctx)
+	if err == nil {
+		c.turns.received(msg)
+	}
+	return typ, msg, err
+}
+
+func (c *openAIWSObservedFrameConn) WriteFrame(ctx context.Context, typ coderws.MessageType, msg []byte) error {
+	c.turns.mu.Lock()
+	defer c.turns.mu.Unlock()
+	observeForwardOps(func() {
+		t := c.turns
+		if t.attempt == nil {
+			t.attempt = t.stream.rec.StartAttempt(t.account.Name)
+		}
+		t.stream.handle = t.stream.rec.BeginResponse(t.attempt.Sent())
+	})
+	err := c.FrameConn.WriteFrame(ctx, typ, msg)
+	observeWSRequestWrite(c.turns.stream.rec, int64(len(msg)), err)
+	return err
+}
 
 type openAIWSClientFrameConn struct {
 	conn                 *coderws.Conn
@@ -30,6 +185,7 @@ type openAIWSClientFrameConn struct {
 	// model identifier they supplied for the current turn.
 	restoreResponseModel func([]byte) []byte
 	restoreToolNames     func([]byte) []byte
+	observeWrite         func([]byte, error)
 }
 
 // openAIWSPolicyEnforcingFrameConn wraps a client-side FrameConn and runs
@@ -652,7 +808,11 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 			payload = c.restoreToolNames(payload)
 		}
 	}
-	return c.conn.Write(ctx, msgType, payload)
+	err := c.conn.Write(ctx, msgType, payload)
+	if c.observeWrite != nil {
+		c.observeWrite(payload, err)
+	}
+	return err
 }
 
 func (c *openAIWSClientFrameConn) Close() error {
@@ -673,7 +833,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	firstClientMessage []byte,
 	hooks *OpenAIWSIngressHooks,
 	wsDecision OpenAIWSProtocolDecision,
-) error {
+) (returnErr error) {
 	// The same request context survives scheduler failover attempts. Clear any
 	// reverse mapping installed by the prior account before processing frames.
 	setCodexToolNameReverse(c, nil)
@@ -689,6 +849,23 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
+	initialRequestModel := ""
+	if hooks != nil {
+		initialRequestModel = strings.TrimSpace(hooks.InitialRequestModel)
+	}
+	if initialRequestModel == "" {
+		initialRequestModel = openAIWSPassthroughRequestModelForFrame(firstClientMessage)
+	}
+	tracker := OpenAIWSTurnTrackerFromContext(ctx)
+	if tracker == nil {
+		tracker = NewOpenAIWSTurnTracker(ctx)
+		defer func() { tracker.FinalizeTurn(returnErr, 0) }()
+	}
+	turns := &openAIWSPassthroughTurnOps{tracker: tracker, turn: tracker.firstTurnNumber() - 1, client: c, account: account}
+	turns.begin(firstClientMessage, initialRequestModel)
+	observeWire := turns.stream.rec != nil
+	defer func() { turns.finishResidual(returnErr) }()
+
 	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(firstClientMessage, account)
 		if liteErr != nil {
@@ -726,13 +903,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// negotiated at session.update time. Without this fallback, an empty
 	// model would miss any admin-configured model whitelist and be silently
 	// passed through, defeating that policy on every frame after the first.
-	initialRequestModel := ""
-	if hooks != nil {
-		initialRequestModel = strings.TrimSpace(hooks.InitialRequestModel)
-	}
-	if initialRequestModel == "" {
-		initialRequestModel = openAIWSPassthroughRequestModelForFrame(firstClientMessage)
-	}
 	if hooks != nil && hooks.MapRequestModel != nil {
 		mappedModel, mapErr := hooks.MapRequestModel(1, initialRequestModel)
 		if mapErr != nil {
@@ -876,6 +1046,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		if err != nil {
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
+		observeForwardOps(func() { turns.attempt = turns.stream.rec.StartAttempt(account.Name) })
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 		cancelDial()
@@ -890,6 +1061,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
 		if s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
+			observeForwardOps(func() {
+				(&compatForwardOps{account: account, rec: turns.stream.rec, attempt: turns.attempt}).fail(dialErr, "transport", statusCode, "", false)
+				turns.attempt = nil
+			})
 			if recoveryErr := s.recoverAgentIdentityTask(ctx, account, account.GetCredential("task_id")); recoveryErr != nil {
 				return fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 			}
@@ -922,8 +1097,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if !ok {
 		return errors.New("openai ws passthrough upstream connection does not support frame relay")
 	}
+	relayFrames := upstreamFrameConn
+	if observeWire {
+		relayFrames = &openAIWSObservedFrameConn{upstreamFrameConn, turns}
+	}
 	relayUpstreamFrameConn := &openAIWSPassthroughFirstOutputFrameConn{
-		inner:             upstreamFrameConn,
+		inner:             relayFrames,
 		activeReadTimeout: s.openAIWSPassthroughIdleTimeout(),
 		deadlineChanged:   make(chan struct{}, 1),
 		resolveDeadline: func(payload []byte) openAIWSPassthroughFirstOutputDeadline {
@@ -951,6 +1130,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		},
 	}
 
+	var observedSessionModel atomic.Value
+	observedSessionModel.Store(capturedSessionModel)
 	completedTurns := atomic.Int32{}
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	var acceptedTurnStartedAt atomic.Pointer[time.Time]
@@ -971,6 +1152,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			return restoreCodexToolNamesFromContext(c, payload)
 		},
 	}
+	clientFrameConn.observeWrite = turns.delivered
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
 		inner: clientFrameConn,
 		// 注意线程安全：filter 仅在 runClientToUpstream 这一条
@@ -997,6 +1179,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					err := errors.New("overlapping response.create is not supported")
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
 				}
+				turns.begin(payload, usageMeta.requestModelForFrame(payload))
 				defer func() {
 					if !acceptedTurn {
 						turnLifecycle.cancelResponseCreate()
@@ -1085,6 +1268,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// 字段，response.create 自己的 model 仍然由其本帧字段决定。
 			if updated := openAIWSPassthroughPolicyModelFromSessionFrame(account, payload); updated != "" {
 				capturedSessionModel = updated
+				observedSessionModel.Store(updated)
 			}
 			usageMeta.updateSessionRequestModel(payload)
 			if requestModelForThisFrame == "" {
@@ -1163,7 +1347,15 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if (msgType == coderws.MessageText || msgType == coderws.MessageBinary) && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
 				return msgType, payload, nil
 			}
-			if writeErr := upstreamFrameConn.WriteFrame(readCtx, msgType, payload); writeErr != nil {
+			var rec *monitoring.OpsRecorder
+			if observeWire {
+				turns.mu.Lock()
+				rec = turns.stream.rec
+				turns.mu.Unlock()
+			}
+			writeErr := upstreamFrameConn.WriteFrame(readCtx, msgType, payload)
+			observeWSRequestWrite(rec, int64(len(payload)), writeErr)
+			if writeErr != nil {
 				return msgType, payload, writeErr
 			}
 		}
@@ -1206,6 +1398,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				)
 			},
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
+				// The relay invokes this callback before writing the terminal frame.
+				// Billing needs the upstream terminal time now. delivered settles
+				// the turn under the terminal-write gate after downstream accounting.
+				turns.mu.Lock()
+				observeForwardOps(func() { turns.attempt.BodyDoneFor(turns.stream.handle, nil) })
+				turns.mu.Unlock()
 				turnNo := int(completedTurns.Add(1))
 				if hooks != nil && hooks.TurnStarted != nil && !turn.StartedAt.IsZero() {
 					hooks.TurnStarted(turnNo, turn.StartedAt)
@@ -1253,6 +1451,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if hooks != nil && hooks.AfterTurn != nil {
 					hooks.AfterTurn(turnNo, turnResult, nil)
 				}
+				if turn.TerminalEventType == "error" {
+					turns.finishBareError()
+				}
 			},
 			BeforeClientWrite: func(msgType coderws.MessageType, payload []byte) {
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
@@ -1269,6 +1470,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 			},
 			BeforeRelayCancel: func(exit openaiwsv2.RelayExit) {
+				if observeWire && ((exit.Stage == "read_client" && exit.Graceful) || exit.Stage == "write_client") {
+					turnLifecycle.mu.Lock()
+					turns.mu.Lock()
+					observeForwardOps(func() { turns.stream.rec.MarkClientAbort("response") })
+					turns.mu.Unlock()
+					turnLifecycle.mu.Unlock()
+				}
+
 				if context.Cause(ctx) != nil {
 					return
 				}
@@ -1296,8 +1505,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(payload)
 				isPreOutputRateLimit := eventType == "error" && !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw)
+				sessionModel := observedSessionModel.Load().(string)
 				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && !isPreOutputRateLimit {
-					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, capturedSessionModel, handshakeHeaders, payload)
+					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, sessionModel, handshakeHeaders, payload)
 				}
 				if eventType != "error" {
 					return nil
@@ -1305,7 +1515,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if wroteDownstream || !isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
 					return nil
 				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, capturedSessionModel)
+				s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, sessionModel)
 				logOpenAIWSV2Passthrough(
 					"relay_rate_limit_failover account_id=%d err_code=%s err_type=%s err_message=%s",
 					account.ID,

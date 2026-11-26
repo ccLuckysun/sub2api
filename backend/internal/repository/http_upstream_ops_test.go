@@ -155,7 +155,7 @@ func TestHTTPUpstreamOpsPublicResponseIdentity(t *testing.T) {
 				require.Same(t, outer, resp.Body, "reinstallation preserves tracking and adds no counter")
 				require.Same(t, handle, monitoring.ResponseHandle(resp))
 				require.Zero(t, testutil.ToFloat64(m.TransferBytes.WithLabelValues("resp_upstream")), "identity lookup and reinstallation never read the body")
-				ttft := m.UpstreamTTFT.WithLabelValues("unknown")
+				ttft := m.UpstreamTTFT.WithLabelValues("unknown", "responses")
 				require.Zero(t, repositoryOpsHistogram(t, ttft).GetSampleCount())
 				data, err := io.ReadAll(resp.Body)
 				require.NoError(t, err)
@@ -305,7 +305,7 @@ func TestHTTPUpstreamOpsGrokFallbackAndReplay(t *testing.T) {
 				wantTTFT = 1
 			}
 			require.Equal(t, 1.0, testutil.ToFloat64(m.Attempts.WithLabelValues(outcome)))
-			require.Equal(t, wantTTFT, repositoryOpsHistogram(t, m.UpstreamTTFT.WithLabelValues("unknown")).GetSampleCount())
+			require.Equal(t, wantTTFT, repositoryOpsHistogram(t, m.UpstreamTTFT.WithLabelValues("unknown", "responses")).GetSampleCount())
 			bodyMetric := repositoryOpsHistogram(t, m.RequestBody.WithLabelValues("responses"))
 			require.EqualValues(t, 1, bodyMetric.GetSampleCount())
 			require.Equal(t, float64(len(input)), bodyMetric.GetSampleSum())
@@ -314,7 +314,7 @@ func TestHTTPUpstreamOpsGrokFallbackAndReplay(t *testing.T) {
 			}
 			total := 0.0
 			for _, phase := range []string{"body_read", "wait", "gateway", "upstream", "response", "finish"} {
-				value := repositoryOpsHistogram(t, m.RequestPhase.WithLabelValues(phase))
+				value := repositoryOpsHistogram(t, m.RequestPhase.WithLabelValues(phase, "responses"))
 				require.EqualValues(t, 1, value.GetSampleCount(), phase)
 				require.GreaterOrEqual(t, value.GetSampleSum(), 0.0, phase)
 				total += value.GetSampleSum()

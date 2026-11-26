@@ -414,7 +414,7 @@
       "id": 6,
       "title": "账号健康矩阵",
       "type": "table",
-      "description": "当前 $__range 内 Prometheus 上游 attempt 口径的请求数、QPS、失败率与 P95 TTFT；摘除/降权前先核实样本量。",
+      "description": "当前 $__range 内按账号聚合上游 attempt 的请求数、QPS 与失败率。P95 上游首字节耗时按所选端点类别筛选。摘除或降权前先核实样本量。",
       "datasource": {
         "type": "prometheus",
         "uid": "sub2api-prometheus"
@@ -468,7 +468,7 @@
             "type": "prometheus",
             "uid": "sub2api-prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (account, le)(rate(sub2api_upstream_ttft_seconds_bucket[$__range])))",
+          "expr": "histogram_quantile(0.95, sum by (account)(rate(sub2api_upstream_ttft_seconds{endpoint_class=~\"$endpoint\"}[$__range])))",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -939,7 +939,7 @@
       },
       "gridPos": {
         "h": 9,
-        "w": 6,
+        "w": 8,
         "x": 0,
         "y": 15
       },
@@ -950,7 +950,7 @@
             "type": "prometheus",
             "uid": "sub2api-prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (phase, le)(rate(sub2api_request_phase_seconds_bucket{phase!=\"headers_end\"}[$__range])))",
+          "expr": "histogram_quantile(0.95, sum by (phase)(rate(sub2api_request_phase_seconds{phase!=\"headers_end\",endpoint_class=~\"$endpoint\"}[$__range])))",
           "legendFormat": "{{phase}}",
           "range": false,
           "instant": true
@@ -1134,6 +1134,688 @@
     },
     {
       "id": 9,
+      "title": "6 段耗时真实单笔 Max",
+      "type": "bargauge",
+      "description": "仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。按链路段取所选时段内记录的最大单笔耗时。流式请求的 response 段包含模型持续生成和下发输出的时间。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "sub2api-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 8,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "max by (phase)(max_over_time(sub2api_request_phase_max_seconds{phase!=\"headers_end\",endpoint_class=~\"$endpoint\"}[$__range]))",
+          "legendFormat": "{{phase}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "interval": "15s",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 3,
+          "noValue": "无流量",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#3ecf8e",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "body_read"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "读取请求体"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#3987e5"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "wait"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "槽位等待"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#1aa57a"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "gateway"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "网关本地"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#e07a3f"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "upstream"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "上游耗时"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d4a72c"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "response"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "响应传输"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#d9669a"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "finish"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "收尾"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#9085e9"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*未采集.*"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "未采集"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "valueMode": "text",
+        "namePlacement": "left",
+        "showUnfilled": true,
+        "textMode": "value_and_name",
+        "sizing": "manual",
+        "minVizWidth": 8,
+        "minVizHeight": 22,
+        "maxVizHeight": 34,
+        "text": {
+          "valueSize": 13
+        },
+        "legend": {
+          "showLegend": false
+        }
+      }
+    },
+    {
+      "id": 10,
+      "title": "超 300s 极端长尾样本占比",
+      "type": "bargauge",
+      "description": "仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。按段估算耗时超过 300s 的样本占比。告警按实例和阶段评估：15 分钟内至少 20 个样本且占比 > 1% 持续 15 分钟时触发。排查模型深度推理或上游卡顿时，注意流式请求的 response 段包含模型持续生成和下发输出的时间。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "sub2api-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 16,
+        "y": 15
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "histogram_fraction(300, +Inf, sum by (phase)(rate(sub2api_request_phase_seconds{phase!=\"headers_end\",endpoint_class=~\"$endpoint\"}[$__range])))",
+          "legendFormat": "{{phase}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "interval": "15s",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "noValue": "无流量",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#6c7782",
+                "value": null
+              },
+              {
+                "color": "#3ecf8e",
+                "value": 0
+              },
+              {
+                "color": "#f5b942",
+                "value": 0.01
+              },
+              {
+                "color": "#ef6b6b",
+                "value": 0.05
+              }
+            ]
+          },
+          "min": 0,
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "body_read"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "读取请求体"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "wait"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "槽位等待"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "gateway"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "网关本地"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "upstream"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "上游耗时"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "response"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "响应传输"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "finish"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "收尾"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*未采集.*"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "未采集"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "valueMode": "text",
+        "namePlacement": "left",
+        "showUnfilled": true,
+        "textMode": "value_and_name",
+        "sizing": "manual",
+        "minVizWidth": 8,
+        "minVizHeight": 22,
+        "maxVizHeight": 34,
+        "text": {
+          "valueSize": 13
+        },
+        "legend": {
+          "showLegend": false
+        }
+      }
+    },
+    {
+      "id": 11,
+      "title": "请求体大小分布（按端点类 P50 / P95 / Max）",
+      "type": "table",
+      "description": "按端点类别比较实际读取的请求体字节数。P50 和 P95 来自所选时段的直方图，真实 Max 取该时段记录的最大单笔字节数。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "sub2api-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 8,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "histogram_quantile(0.50, sum by (endpoint_class)(rate(sub2api_request_body_bytes{endpoint_class=~\"$endpoint\"}[$__range])))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (endpoint_class)(rate(sub2api_request_body_bytes{endpoint_class=~\"$endpoint\"}[$__range])))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "max by (endpoint_class)(max_over_time(sub2api_request_body_max_bytes{endpoint_class=~\"$endpoint\"}[$__range]))",
+          "legendFormat": "",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "interval": "15s",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "无流量",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#3ecf8e",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "filterable": false,
+            "inspect": false,
+            "wrapText": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "endpoint_class"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "端点类别"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "P50"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.align",
+                "value": "right"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "P95"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.align",
+                "value": "right"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "真实 Max"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.align",
+                "value": "right"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*未采集.*"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "未采集"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "frameIndex": 0,
+        "showHeader": true,
+        "showTypeIcons": false,
+        "cellHeight": "sm",
+        "maxRowHeight": 80,
+        "enablePagination": false,
+        "footer": {
+          "show": false,
+          "reducer": [
+            "count"
+          ],
+          "countRows": false,
+          "fields": ""
+        },
+        "sortBy": []
+      },
+      "transformations": [
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "endpoint_class",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Time 1": true,
+              "Time 2": true,
+              "Time 3": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "请求体真实单笔 Max（按端点类）",
+      "type": "bargauge",
+      "description": "按端点类别展示所选时段内记录的最大单笔请求体字节数，可与读体阶段耗时对照。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "sub2api-prometheus"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 5,
+        "x": 8,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "sub2api-prometheus"
+          },
+          "expr": "max by (endpoint_class)(max_over_time(sub2api_request_body_max_bytes{endpoint_class=~\"$endpoint\"}[$__range]))",
+          "legendFormat": "{{endpoint_class}}",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "interval": "15s",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 1,
+          "noValue": "无流量",
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#3ecf8e",
+                "value": null
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*未采集.*"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "未采集"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "valueMode": "text",
+        "namePlacement": "left",
+        "showUnfilled": true,
+        "textMode": "value_and_name",
+        "sizing": "manual",
+        "minVizWidth": 8,
+        "minVizHeight": 22,
+        "maxVizHeight": 34,
+        "text": {
+          "valueSize": 13
+        },
+        "legend": {
+          "showLegend": false
+        }
+      }
+    },
+    {
+      "id": 13,
       "title": "5 方向字节传输速率",
       "type": "bargauge",
       "description": "当前 $__range 内 5 方向字节吞吐速率。上游/下发不相等属正常（gzip 解压、协议转换、重试或客户端中断）。",
@@ -1144,8 +1826,8 @@
       "gridPos": {
         "h": 9,
         "w": 6,
-        "x": 6,
-        "y": 15
+        "x": 13,
+        "y": 24
       },
       "targets": [
         {
@@ -1318,97 +2000,7 @@
       }
     },
     {
-      "id": 10,
-      "title": "请求体大小 P95（按端点类）",
-      "type": "bargauge",
-      "description": "当前 $__range 内按 endpoint_class 聚合的入站请求体实际字节 P95；大上下文请求会显著拉高 body_read 耗时。",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "sub2api-prometheus"
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 6,
-        "x": 12,
-        "y": 15
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "sub2api-prometheus"
-          },
-          "expr": "histogram_quantile(0.95, sum by (endpoint_class, le)(rate(sub2api_request_body_bytes_bucket[$__range])))",
-          "legendFormat": "{{endpoint_class}}",
-          "range": false,
-          "instant": true
-        }
-      ],
-      "interval": "15s",
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "decimals": 1,
-          "noValue": "无流量",
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "#3ecf8e",
-                "value": null
-              }
-            ]
-          },
-          "min": 0,
-          "color": {
-            "mode": "thresholds"
-          }
-        },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byRegexp",
-              "options": ".*未采集.*"
-            },
-            "properties": [
-              {
-                "id": "displayName",
-                "value": "未采集"
-              }
-            ]
-          }
-        ]
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "orientation": "horizontal",
-        "displayMode": "basic",
-        "valueMode": "text",
-        "namePlacement": "left",
-        "showUnfilled": true,
-        "textMode": "value_and_name",
-        "sizing": "manual",
-        "minVizWidth": 8,
-        "minVizHeight": 22,
-        "maxVizHeight": 34,
-        "text": {
-          "valueSize": 13
-        },
-        "legend": {
-          "showLegend": false
-        }
-      }
-    },
-    {
-      "id": 11,
+      "id": 14,
       "title": "客户端中断分布",
       "type": "bargauge",
       "description": "当前 $__range 内客户端断开阶段分布（body_read / response）；无中断时无数据属健康。",
@@ -1418,9 +2010,9 @@
       },
       "gridPos": {
         "h": 9,
-        "w": 6,
-        "x": 18,
-        "y": 15
+        "w": 5,
+        "x": 19,
+        "y": 24
       },
       "targets": [
         {
@@ -1536,7 +2128,7 @@
       }
     },
     {
-      "id": 12,
+      "id": 15,
       "title": "WebSocket 活跃连接",
       "type": "bargauge",
       "description": "当前活跃 WebSocket 长连接数（sub2api_ws_active_connections，按 endpoint 区分，覆盖 responses / realtime / live 网关 WS 端点）。与 HTTP 6 段耗时及网关请求指标完全独立。",
@@ -1548,7 +2140,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 24
+        "y": 33
       },
       "targets": [
         {
@@ -1683,7 +2275,7 @@
       }
     },
     {
-      "id": 13,
+      "id": 16,
       "title": "WebSocket 连接状态（握手与断开速率）",
       "type": "bargauge",
       "description": "当前 $__range 内 WebSocket 握手与断开速率（sub2api_ws_connections_total 按 endpoint 与 outcome 聚合，覆盖 responses / realtime / live 网关 WS 端点）。与 HTTP 请求指标完全分开，无 WS 流量时显示无流量。",
@@ -1695,7 +2287,7 @@
         "h": 9,
         "w": 16,
         "x": 8,
-        "y": 24
+        "y": 33
       },
       "targets": [
         {
@@ -2076,6 +2668,58 @@
             "value": "http://127.0.0.1:8080"
           }
         ],
+        "hide": 0,
+        "skipUrlSync": false
+      },
+      {
+        "name": "endpoint",
+        "label": "端点类别",
+        "type": "custom",
+        "query": "responses,chat,embeddings,images,other",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [
+          {
+            "selected": true,
+            "text": "All",
+            "value": "$__all"
+          },
+          {
+            "selected": false,
+            "text": "responses",
+            "value": "responses"
+          },
+          {
+            "selected": false,
+            "text": "chat",
+            "value": "chat"
+          },
+          {
+            "selected": false,
+            "text": "embeddings",
+            "value": "embeddings"
+          },
+          {
+            "selected": false,
+            "text": "images",
+            "value": "images"
+          },
+          {
+            "selected": false,
+            "text": "other",
+            "value": "other"
+          }
+        ],
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
         "hide": 0,
         "skipUrlSync": false
       }

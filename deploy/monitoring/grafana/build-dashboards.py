@@ -221,8 +221,8 @@ DASHBOARDS = [
               desc="1h 内 M-10 成功网关请求占比。业务失败可能发生在已写出 200 的 SSE 中，不能只看 HTTP 5xx。"),
             P("ov_p95_total", "stat", "P95 总耗时", 3, 4, unit="s", decimals=2,
               desc="当前 $__range 内网关总耗时直方图 P95；受桶边界插值影响，不是各段 P95 相加。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。"),
-            P("ov_ttft", "stat", "P95 TTFT", 3, 4, unit="s", decimals=2,
-              desc="最终 attempt 首次发送到尾响应首字节；与 upstream 重叠，不参与段堆叠。无首字节不观察。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。"),
+            P("ov_ttft", "stat", "P95 上游首字节", 3, 4, unit="s", decimals=2,
+              desc="从最终 attempt 发出到收到上游响应体首字节。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。"),
             P("ov_in", "stat", "入向带宽", 3, 4, unit="Bps", decimals=2,
               desc="当前 $__range 内客户端请求体 in_wire 实际读取字节平均速率；gzip 按压缩后长度计，不使用 Content-Length。"),
             P("ov_out", "stat", "出向带宽", 3, 4, unit="Bps", decimals=2,
@@ -231,15 +231,17 @@ DASHBOARDS = [
               desc="当前 $__range 内 resp_upstream / resp_downstream。>1.2 可能是客户端 abort、协议转换或流式重写；不能单独定性截断。"),
             P("ov_cov", "stat", "数据完整性", 3, 4, unit="percentunit", decimals=1,
               desc="M-9 request 覆盖率。0~1 比例；-1 表示无样本，不是 0% 或成功率。"),
-            P("ov_share", "bargauge", "链路段耗时占比", 9, 10, unit="s", decimals=3,
+            P("ov_share", "bargauge", "链路段平均耗时", 12, 10, unit="s", decimals=3,
               desc="当前 $__range 内 6 个互斥链路段平均耗时（sum/count，排除与 upstream 重叠的 headers_end）。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）；`response`（响应传输）段在流式模型请求下主要反映模型持续生成输出的时间，而非单纯网络带宽慢。均值受长流式请求拉高，排查看 02 页 P95。"),
-            P("ov_fail", "bargauge", "失败分类与根因 Top 6", 7, 10, unit="short", decimals=0,
+            P("ov_ttft_split", "bargauge", "TTFT 三口径拆解 P95（上游首字节 / 首内容 Token / 响应流传输）", 12, 10, unit="s", decimals=3,
+              desc="仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。上游首字节从最终 attempt 发出时起算；首内容 Token 从网关收到请求时起算，包含读体、排队和重试。response 从收到响应头持续到下发结束，流式模型持续生成输出时，这一段可能占总耗时的大部分。"),
+            P("ov_fail", "bargauge", "失败分类与根因 Top 6", 12, 10, unit="short", decimals=0,
               desc="近 $__range 内 M-10 HTTP 失败请求按 result 分类汇总与 failure_reason Top 6（已排除 WebSocket 101 升级）；无失败时无数据是健康状态，不是未采集。unknown 长期偏高说明分类缺失。"),
-            P("ov_coverage", "bargauge", "数据完整性明细", 8, 10, unit="percentunit", decimals=1,
-              desc="4 类 M-9 覆盖率（request/account/bytes/user）。<90% 黄；-1 灰=无样本；缺序列不等于健康。"),
+            P("ov_coverage", "bargauge", "数据完整性明细", 12, 10, unit="percentunit", decimals=1,
+              desc="5 类 M-9 覆盖率（request/account/bytes/user/body_bytes）。低于 90% 显示黄色，-1 表示无样本。"),
             P("ov_acct", "table", "上游账号速览", 14, 10,
               transformations=join_and_hide_time("account", 3),
-              desc="当前 $__range 内按账号聚合的 Prometheus 上游 attempt QPS、失败率与 P95 TTFT；低样本百分比噪声大。"),
+              desc="当前 $__range 内按账号聚合上游 attempt 的 QPS 与失败率。P95 上游首字节耗时按所选端点类别筛选。"),
             P("ov_abort_retry", "bargauge", "客户端中断与重试概览", 10, 10, unit="short", decimals=0,
               desc="当前 $__range 内客户端按阶段中断次数与 attempt 结果分布；区分客户端主动取消、首次成功与重试恢复。"),
         ],
@@ -261,17 +263,24 @@ DASHBOARDS = [
               desc="M-7 跨账号切换次数的 5m increase。同账号重试不算；突增通常意味着上游账号故障或限流。"),
             P("nc_accounts", "table", "账号健康矩阵", 14, 10,
               transformations=join_and_hide_time("account", 4),
-              desc="当前 $__range 内 Prometheus 上游 attempt 口径的请求数、QPS、失败率与 P95 TTFT；摘除/降权前先核实样本量。"),
+              desc="当前 $__range 内按账号聚合上游 attempt 的请求数、QPS 与失败率。P95 上游首字节耗时按所选端点类别筛选。摘除或降权前先核实样本量。"),
             P("nc_models", "table", "模型档位对比", 10, 10,
               transformations=join_and_hide_time("model_class", 2),
               desc="当前 $__range 内按模型档位（model_class）聚合的请求数与成功率；重试会产生多次 attempt 计数。"),
-            P("nc_phase_p95", "bargauge", "6 段耗时 P95", 6, 9, unit="s", decimals=3,
+            P("nc_phase_p95", "bargauge", "6 段耗时 P95", 8, 9, unit="s", decimals=3,
               desc="当前 $__range 内 6 个互斥链路段直方图 P95（排除 headers_end）。仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）；`response`（响应传输）段在流式模型请求下主要反映模型持续生成输出的时间，而非单纯网络带宽慢。各段 P95 不可直接相加等于总耗时 P95。"),
+            P("nc_phase_max", "bargauge", "6 段耗时真实单笔 Max", 8, 9, unit="s", decimals=3,
+              desc="仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。按链路段取所选时段内记录的最大单笔耗时。流式请求的 response 段包含模型持续生成和下发输出的时间。"),
+            P("nc_tail_over_300s", "bargauge", "超 300s 极端长尾样本占比", 8, 9, unit="percentunit", decimals=2,
+              desc="仅统计 HTTP 网关转发请求（不含 WebSocket 长连接升级）。按段估算耗时超过 300s 的样本占比。告警按实例和阶段评估：15 分钟内至少 20 个样本且占比 > 1% 持续 15 分钟时触发。排查模型深度推理或上游卡顿时，注意流式请求的 response 段包含模型持续生成和下发输出的时间。"),
+            P("nc_body_p95", "table", "请求体大小分布（按端点类 P50 / P95 / Max）", 8, 9,
+              transformations=join_and_hide_time("endpoint_class", 3),
+              desc="按端点类别比较实际读取的请求体字节数。P50 和 P95 来自所选时段的直方图，真实 Max 取该时段记录的最大单笔字节数。"),
+            P("nc_body_max", "bargauge", "请求体真实单笔 Max（按端点类）", 5, 9, unit="bytes", decimals=1,
+              desc="按端点类别展示所选时段内记录的最大单笔请求体字节数，可与读体阶段耗时对照。"),
             P("nc_transfer", "bargauge", "5 方向字节传输速率", 6, 9, unit="Bps", decimals=2,
               desc="当前 $__range 内 5 方向字节吞吐速率。上游/下发不相等属正常（gzip 解压、协议转换、重试或客户端中断）。"),
-            P("nc_body_p95", "bargauge", "请求体大小 P95（按端点类）", 6, 9, unit="bytes", decimals=1,
-              desc="当前 $__range 内按 endpoint_class 聚合的入站请求体实际字节 P95；大上下文请求会显著拉高 body_read 耗时。"),
-            P("nc_aborts", "bargauge", "客户端中断分布", 6, 9, unit="short", decimals=0,
+            P("nc_aborts", "bargauge", "客户端中断分布", 5, 9, unit="short", decimals=0,
               desc="当前 $__range 内客户端断开阶段分布（body_read / response）；无中断时无数据属健康。"),
             P("nc_ws_active", "bargauge", "WebSocket 活跃连接", 8, 9, unit="short", decimals=0,
               desc="当前活跃 WebSocket 长连接数（sub2api_ws_active_connections，按 endpoint 区分，覆盖 responses / realtime / live 网关 WS 端点）。与 HTTP 6 段耗时及网关请求指标完全独立。"),
@@ -338,6 +347,10 @@ DASHBOARDS = [
 # ---------------------------------------------------------------------------
 # Queries. Each entry is a list of Prometheus targets for one panel.
 # ---------------------------------------------------------------------------
+UPSTREAM_FIRST_BYTE_P95 = 'histogram_quantile(0.95, sum(rate(sub2api_request_phase_seconds{phase="headers_end",endpoint_class=~"$endpoint"}[$__range])))'
+ACCOUNT_TTFT_P95 = 'histogram_quantile(0.95, sum by (account)(rate(sub2api_upstream_ttft_seconds{endpoint_class=~"$endpoint"}[$__range])))'
+BODY_MAX = 'max by (endpoint_class)(max_over_time(sub2api_request_body_max_bytes{endpoint_class=~"$endpoint"}[$__range]))'
+
 QUERIES = {
     # 01 overview
     "ov_qps": [dict(
@@ -349,13 +362,20 @@ QUERIES = {
         legend="成功率",
     )],
     "ov_p95_total": [dict(
-        expr="histogram_quantile(0.95, sum by (le)(rate(sub2api_gateway_request_duration_seconds_bucket[$__range])))",
+        expr='histogram_quantile(0.95, sum(rate(sub2api_gateway_request_duration_seconds{endpoint_class=~"$endpoint"}[$__range])))',
         legend="P95 总耗时",
     )],
     "ov_ttft": [dict(
-        expr='histogram_quantile(0.95, sum by (le)(rate(sub2api_request_phase_seconds_bucket{phase="headers_end"}[$__range])))',
-        legend="P95 TTFT",
+        expr=UPSTREAM_FIRST_BYTE_P95,
+        legend="P95 上游首字节",
     )],
+    "ov_ttft_split": [
+        dict(expr=UPSTREAM_FIRST_BYTE_P95, legend="上游首字节 P95"),
+        dict(expr='histogram_quantile(0.95, sum(rate(sub2api_first_content_token_seconds{endpoint_class=~"$endpoint"}[$__range])))',
+             legend="首内容 Token P95（端到端）"),
+        dict(expr='histogram_quantile(0.95, sum(rate(sub2api_request_phase_seconds{phase="response",endpoint_class=~"$endpoint"}[$__range])))',
+             legend="响应流传输 P95 (response)"),
+    ],
     "ov_in": [dict(
         expr='sum(rate(sub2api_transfer_bytes_total{direction="in_wire"}[$__range]))',
         legend="入向带宽",
@@ -373,7 +393,8 @@ QUERIES = {
         legend="数据完整性",
     )],
     "ov_share": [dict(
-        expr='sum by (phase)(increase(sub2api_request_phase_seconds_sum{phase!="headers_end"}[$__range])) / clamp_min(sum by (phase)(increase(sub2api_request_phase_seconds_count{phase!="headers_end"}[$__range])), 1)',
+        expr=('sum by (phase)(histogram_sum(increase(sub2api_request_phase_seconds{phase!="headers_end",endpoint_class=~"$endpoint"}[$__range])))'
+              ' / clamp_min(sum by (phase)(histogram_count(increase(sub2api_request_phase_seconds{phase!="headers_end",endpoint_class=~"$endpoint"}[$__range]))), 1)'),
         legend="{{phase}}",
     )],
     "ov_fail": [
@@ -400,7 +421,7 @@ QUERIES = {
             legend="", prom_format="table",
         ),
         dict(
-            expr="histogram_quantile(0.95, sum by (account, le)(rate(sub2api_upstream_ttft_seconds_bucket[$__range])))",
+            expr=ACCOUNT_TTFT_P95,
             legend="", prom_format="table",
         ),
     ],
@@ -446,7 +467,7 @@ QUERIES = {
             legend="", prom_format="table",
         ),
         dict(
-            expr="histogram_quantile(0.95, sum by (account, le)(rate(sub2api_upstream_ttft_seconds_bucket[$__range])))",
+            expr=ACCOUNT_TTFT_P95,
             legend="", prom_format="table",
         ),
     ],
@@ -461,15 +482,30 @@ QUERIES = {
         ),
     ],
     "nc_phase_p95": [dict(
-        expr='histogram_quantile(0.95, sum by (phase, le)(rate(sub2api_request_phase_seconds_bucket{phase!="headers_end"}[$__range])))',
+        expr='histogram_quantile(0.95, sum by (phase)(rate(sub2api_request_phase_seconds{phase!="headers_end",endpoint_class=~"$endpoint"}[$__range])))',
+        legend="{{phase}}",
+    )],
+    "nc_phase_max": [dict(
+        expr='max by (phase)(max_over_time(sub2api_request_phase_max_seconds{phase!="headers_end",endpoint_class=~"$endpoint"}[$__range]))',
+        legend="{{phase}}",
+    )],
+    "nc_tail_over_300s": [dict(
+        expr='histogram_fraction(300, +Inf, sum by (phase)(rate(sub2api_request_phase_seconds{phase!="headers_end",endpoint_class=~"$endpoint"}[$__range])))',
         legend="{{phase}}",
     )],
     "nc_transfer": [dict(
         expr="sum by (direction)(rate(sub2api_transfer_bytes_total[$__range]))",
         legend="{{direction}}",
     )],
-    "nc_body_p95": [dict(
-        expr="histogram_quantile(0.95, sum by (endpoint_class, le)(rate(sub2api_request_body_bytes_bucket[$__range])))",
+    "nc_body_p95": [
+        dict(expr='histogram_quantile(0.50, sum by (endpoint_class)(rate(sub2api_request_body_bytes{endpoint_class=~"$endpoint"}[$__range])))',
+             prom_format="table"),
+        dict(expr='histogram_quantile(0.95, sum by (endpoint_class)(rate(sub2api_request_body_bytes{endpoint_class=~"$endpoint"}[$__range])))',
+             prom_format="table"),
+        dict(expr=BODY_MAX, prom_format="table"),
+    ],
+    "nc_body_max": [dict(
+        expr=BODY_MAX,
         legend="{{endpoint_class}}",
     )],
     "nc_aborts": [dict(
@@ -524,9 +560,10 @@ QUERIES = {
 NO_VALUE = {
     **dict.fromkeys([
         "ov_qps", "ov_success", "ov_p95_total", "ov_ttft", "ov_in", "ov_out",
-        "ov_amp", "ov_share", "ov_acct", "ov_abort_retry",
+        "ov_amp", "ov_share", "ov_ttft_split", "ov_acct", "ov_abort_retry",
         "nc_retry", "nc_switch", "nc_accounts", "nc_models",
-        "nc_phase_p95", "nc_transfer", "nc_body_p95", "nc_ws_events",
+        "nc_phase_p95", "nc_phase_max", "nc_tail_over_300s", "nc_transfer",
+        "nc_body_p95", "nc_body_max", "nc_ws_events",
         "hs_qps",
     ], "无流量"),
     "ov_fail": "无失败",
@@ -556,7 +593,7 @@ STYLE = {
     "nc_retry": dict(thresholds=thresholds((GRAY, None), (GREEN, 0), (YELLOW, 0.2), (RED, 0.4)), color_mode="value"),
     "nc_phase_p95": dict(unit="s", decimals=3, min=0),
     "nc_transfer": dict(unit="Bps", decimals=2, min=0),
-    "nc_body_p95": dict(unit="bytes", decimals=1, min=0),
+    "nc_tail_over_300s": dict(min=0, thresholds=thresholds((GRAY, None), (GREEN, 0), (YELLOW, 0.01), (RED, 0.05))),
     "nc_aborts": dict(unit="short", decimals=0, min=0),
     "nc_ws_active": dict(unit="short", decimals=0, min=0),
     "nc_ws_events": dict(unit="ops", decimals=2, min=0),
@@ -582,15 +619,23 @@ STYLE = {
 
 SERIES = {
     "ov_share": [(key, name, color) for key, name, color in PHASE],
+    "ov_ttft_split": [
+        ("上游首字节 P95", "上游首字节 P95", BLUE),
+        ("首内容 Token P95（端到端）", "首内容 Token P95（端到端）", GOLD),
+        ("响应流传输 P95 (response)", "响应流传输 P95 (response)", PINK),
+    ],
     "ov_fail": RESULT_SERIES + [(key, name, color) for key, name, color in REASONS],
     "ov_coverage": [
         ("request", "request（埋点完整）", None),
         ("account", "account（账号可知）", None),
         ("bytes", "bytes（四方向完整）", None),
         ("user", "user（用户 + 密钥）", None),
+        ("body_bytes", "body_bytes（请求体完整）", None),
     ],
     "ov_abort_retry": ABORT_RETRY_SERIES,
     "nc_phase_p95": [(key, name, color) for key, name, color in PHASE],
+    "nc_phase_max": PHASE,
+    "nc_tail_over_300s": [(key, name, None) for key, name, _ in PHASE],
     "nc_transfer": [(key, name, color) for key, name, color in DIRECTIONS],
     "nc_aborts": ABORT_STAGES,
     "nc_ws_active": WS_ACTIVE_SERIES,
@@ -656,6 +701,12 @@ COLUMNS = {
         col("Value #A", width=110, unit="short", decimals=0, align="right", display_name="请求数"),
         col("Value #B", width=110, unit="percentunit", decimals=1, align="right", display_name="成功率",
             cell="color-text", thresh=thresholds((RED, None), (YELLOW, 0.95), (GREEN, 0.99))),
+    ],
+    "nc_body_p95": [
+        col("endpoint_class", display_name="端点类别"),
+        col("Value #A", unit="bytes", decimals=1, align="right", display_name="P50"),
+        col("Value #B", unit="bytes", decimals=1, align="right", display_name="P95"),
+        col("Value #C", unit="bytes", decimals=1, align="right", display_name="真实 Max"),
     ],
     "hs_services": [
         col("job", width=120),
@@ -883,8 +934,32 @@ ADMIN_URL_VARIABLE = {
     "skipUrlSync": False,
 }
 
+ENDPOINT_VARIABLE = {
+    "name": "endpoint",
+    "label": "端点类别",
+    "type": "custom",
+    "query": "responses,chat,embeddings,images,other",
+    "current": {"selected": True, "text": ["All"], "value": ["$__all"]},
+    "options": [
+        {"selected": True, "text": "All", "value": "$__all"},
+        {"selected": False, "text": "responses", "value": "responses"},
+        {"selected": False, "text": "chat", "value": "chat"},
+        {"selected": False, "text": "embeddings", "value": "embeddings"},
+        {"selected": False, "text": "images", "value": "images"},
+        {"selected": False, "text": "other", "value": "other"},
+    ],
+    "includeAll": True,
+    "allValue": ".*",
+    "multi": True,
+    "hide": 0,
+    "skipUrlSync": False,
+}
+
 
 def build(spec):
+    variables = [ADMIN_URL_VARIABLE]
+    if spec["id"] in ("overview", "nodes-chain"):
+        variables.append(ENDPOINT_VARIABLE)
     dashboard = {
         "uid": spec["uid"],
         "title": spec["title"],
@@ -897,7 +972,7 @@ def build(spec):
         "time": {"from": spec["time_from"], "to": "now"},
         "tags": ["sub2api", "v2"],
         "panels": [],
-        "templating": {"list": [ADMIN_URL_VARIABLE]},
+        "templating": {"list": variables},
         "links": [],
     }
 

@@ -358,6 +358,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	}
 
 	usage := &ClaudeUsage{}
+	streamOps := newOpenAIStreamOps(ctx, c)
 	var firstTokenMs *int
 	clientDisconnected := false
 	sawTerminalEvent := false
@@ -493,6 +494,9 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				observer.ObserveAnthropic([]byte(trimmed))
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
+				}
+				if !clientDisconnected {
+					streamOps.content(trimmed, "")
 				}
 				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
 					ms := int(time.Since(startTime).Milliseconds())

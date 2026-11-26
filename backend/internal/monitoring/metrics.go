@@ -20,6 +20,8 @@ const (
 	RequestsInFlightName = "sub2api_http_requests_in_flight"
 	// OpsEligibleRequestsTotalName counts finished requests eligible for V2 Ops.
 	OpsEligibleRequestsTotalName = "sub2api_ops_eligible_requests_total"
+	// OpsWSEligibleTurnsTotalName counts gateway WebSocket turns eligible for V2 Ops.
+	OpsWSEligibleTurnsTotalName = "sub2api_ops_ws_eligible_turns_total"
 )
 
 // Response mode label values.
@@ -59,6 +61,8 @@ type Metrics struct {
 	RequestsInFlight prometheus.Gauge
 	// OpsEligibleRequestsTotal counts completed Ops-eligible requests, even if V2 is disabled.
 	OpsEligibleRequestsTotal prometheus.Counter
+	// OpsWSEligibleTurnsTotal counts Ops-eligible WebSocket turns even if V2 is disabled.
+	OpsWSEligibleTurnsTotal prometheus.Counter
 }
 
 // NormalizeMethod maps a request method onto the bounded label set.
@@ -87,11 +91,9 @@ func NewRegistry() (*prometheus.Registry, *Metrics) {
 			Name: RequestsTotalName,
 			Help: "Total number of finished HTTP requests, labeled by method, route template, status code and response mode.",
 		}, []string{"method", "route", "status_code", "response_mode"}),
-		RequestDuration: factory.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    RequestDurationName,
-			Help:    "Full HTTP request lifetime in seconds (not time-to-first-byte; SSE durations cover the whole connection).",
-			Buckets: requestDurationBuckets,
-		}, []string{"method", "route", "response_mode"}),
+		RequestDuration: factory.NewHistogramVec(opsHistogramOpts(
+			RequestDurationName, "Full HTTP request lifetime in seconds (not time-to-first-byte; SSE durations cover the whole connection).", requestDurationBuckets,
+		), []string{"method", "route", "response_mode"}),
 		RequestsInFlight: factory.NewGauge(prometheus.GaugeOpts{
 			Name: RequestsInFlightName,
 			Help: "Number of HTTP requests currently being handled.",
@@ -99,6 +101,10 @@ func NewRegistry() (*prometheus.Registry, *Metrics) {
 		OpsEligibleRequestsTotal: factory.NewCounter(prometheus.CounterOpts{
 			Name: OpsEligibleRequestsTotalName,
 			Help: "Total number of finished HTTP requests eligible for V2 Ops instrumentation, regardless of whether V2 Ops is enabled.",
+		}),
+		OpsWSEligibleTurnsTotal: factory.NewCounter(prometheus.CounterOpts{
+			Name: OpsWSEligibleTurnsTotalName,
+			Help: "Total number of WebSocket turns eligible for V2 Ops instrumentation, regardless of whether V2 Ops is enabled.",
 		}),
 	}
 

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,6 @@ import (
 
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
 )
 
 const openAIWSMessageReadLimitBytes int64 = 16 * 1024 * 1024
@@ -302,14 +302,38 @@ func (c *coderOpenAIWSClientConn) UpstreamPingCount() int64 {
 
 var _ openaiwsv2.FrameConn = (*coderOpenAIWSClientConn)(nil)
 
+type openAIWSJSONByteCounter interface {
+	WriteJSONCounted(context.Context, any) (int64, error)
+}
+
 func (c *coderOpenAIWSClientConn) WriteJSON(ctx context.Context, value any) error {
+	_, err := c.WriteJSONCounted(ctx, value)
+	return err
+}
+
+func encodeOpenAIWSJSON(value any) ([]byte, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+func (c *coderOpenAIWSClientConn) WriteJSONCounted(ctx context.Context, value any) (int64, error) {
 	if c == nil || c.conn == nil {
-		return errOpenAIWSConnClosed
+		return 0, errOpenAIWSConnClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return wsjson.Write(ctx, c.conn, value)
+	data, err := encodeOpenAIWSJSON(value)
+	if err != nil {
+		return 0, err
+	}
+	if err := c.conn.Write(ctx, coderws.MessageText, data); err != nil {
+		return 0, err
+	}
+	return int64(len(data)), nil
 }
 
 func (c *coderOpenAIWSClientConn) ReadMessage(ctx context.Context) ([]byte, error) {

@@ -363,6 +363,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
 
 	var usage ClaudeUsage
+	streamOps := newOpenAIStreamOps(nil, c)
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
@@ -505,6 +506,9 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 			continue
 		}
 
+		if !clientDisconnected {
+			streamOps.content(payload, event.Type)
+		}
 		streamStatus.observe(&event, payload)
 		if streamStatus.upstreamErrType != "" {
 			break

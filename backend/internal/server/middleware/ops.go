@@ -22,10 +22,19 @@ func OpsMiddleware(cfg *config.Config, runtime *monitoring.OpsRuntime) gin.Handl
 		if endpoint, ok := opsWSUpgradeEndpoint(c); ok {
 			var obs *monitoring.WSObserver
 			safeObserve(func() {
+				ctx := monitoring.WithOpsRecorderDependencies(c.Request.Context(), runtime.Accounts, runtime.Coverage, runtime.SampleSink)
+				ctx = monitoring.WithOpsWindowMax(ctx, runtime.WindowMax)
+				ctx = monitoring.WithOpsTurnFactory(ctx, runtime.Metrics, c.FullPath())
+				requestID, clientRequestID := extractOpsCorrelationIDs(c)
+				ctx = monitoring.WithOpsBaseMeta(ctx, monitoring.OpsRequestMeta{
+					RequestID: requestID, ClientRequestID: clientRequestID,
+					HTTPMethod: c.Request.Method, Endpoint: c.FullPath(),
+				})
 				obs = monitoring.NewWSObserver(runtime.Metrics, endpoint)
 				if obs != nil {
-					c.Request = c.Request.WithContext(monitoring.WithWSObserver(c.Request.Context(), obs))
+					ctx = monitoring.WithWSObserver(ctx, obs)
 				}
+				c.Request = c.Request.WithContext(ctx)
 			})
 			defer func() {
 				safeObserve(func() {
@@ -41,8 +50,10 @@ func OpsMiddleware(cfg *config.Config, runtime *monitoring.OpsRuntime) gin.Handl
 		}
 		var rec *monitoring.OpsRecorder
 		var body *monitoring.OpsBody
+		bodyAbsent := c.Request.Body == nil || c.Request.Body == http.NoBody
 		safeObserve(func() {
 			ctx := monitoring.WithOpsRecorderDependencies(c.Request.Context(), runtime.Accounts, runtime.Coverage, runtime.SampleSink)
+			ctx = monitoring.WithOpsWindowMax(ctx, runtime.WindowMax)
 			ctx, rec = monitoring.BeginGatewayRequest(ctx, c.FullPath(), runtime.Metrics)
 			rec.SetHTTPMethod(c.Request.Method)
 			c.Request = c.Request.WithContext(ctx)
@@ -74,7 +85,7 @@ func OpsMiddleware(cfg *config.Config, runtime *monitoring.OpsRuntime) gin.Handl
 						ClientRequestID: clientReqID,
 					})
 				}
-				rec.Finalize(monitoring.FinalizeInput{Status: c.Writer.Status(), Panic: c.GetBool(monitoring.OpsPanicKey)})
+				rec.Finalize(monitoring.FinalizeInput{BodyAbsent: bodyAbsent, Status: c.Writer.Status(), Panic: c.GetBool(monitoring.OpsPanicKey)})
 			})
 		}()
 		c.Next()
@@ -90,7 +101,8 @@ func isOpsGatewayRoute(c *gin.Context) bool {
 	switch c.FullPath() {
 	case "/v1/responses", "/responses", "/backend-api/codex/responses":
 		if method == http.MethodGet {
-			return !strings.EqualFold(strings.TrimSpace(c.GetHeader("Upgrade")), "websocket")
+			_, upgrade := opsWSUpgradeEndpoint(c)
+			return !upgrade
 		}
 		return method == http.MethodPost
 	case "/v1/responses/*subpath", "/responses/*subpath", "/backend-api/codex/responses/*subpath":

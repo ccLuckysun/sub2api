@@ -118,6 +118,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
+	streamOps := newOpenAIStreamOps(ctx, c)
 	var firstTokenMs *int
 	ttftMode := s.openAITTFTMode(ctx)
 	firstOutputProgressObserved := false
@@ -266,6 +267,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	eventInProgress := false
 	eventStartsClientOutput := false
 	eventStartsTTFTOutput := false
+	eventHasContent := false
 	eventShouldFlush := false
 	handlePendingWriteError := func(err error) {
 		if firstOutputStage != nil && !firstOutputStage.closed {
@@ -309,11 +311,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			firstOutputProgressObserved = true
 			stopFirstOutputTimer()
 		}
+		if eventHasContent && !clientDisconnected {
+			streamOps.markContent()
+		}
 		if completedTTFTEvent && firstTokenMs == nil {
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
 		}
 		eventStartsClientOutput = false
+		eventHasContent = false
 		eventStartsTTFTOutput = false
 		eventShouldFlush = false
 	}
@@ -775,6 +781,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 			}
 
+			if !clientDisconnected && streamOps.rec != nil && !streamOps.contentMarked {
+				if guardFirstOutput {
+					eventHasContent = eventHasContent || streamOps.hasContent(data, eventType)
+				} else {
+					streamOps.content(data, eventType)
+				}
+			}
+
 			// Record first token time
 			if !guardFirstOutput && firstTokenMs == nil && startsTTFTOutput {
 				ms := int(time.Since(startTime).Milliseconds())
@@ -803,6 +817,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				terminalFailurePending = false
 				eventInProgress = false
 				eventStartsClientOutput = false
+				eventHasContent = false
 				eventStartsTTFTOutput = false
 				eventShouldFlush = false
 				return
@@ -811,6 +826,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				terminalFailurePending = false
 				eventInProgress = false
 				eventStartsClientOutput = false
+				eventHasContent = false
 				eventStartsTTFTOutput = false
 				eventShouldFlush = false
 				return
@@ -878,13 +894,20 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		for documentScanner.Scan() {
 			processSSELine(documentScanner.Text(), true)
 			if streamEarlyErr != nil {
+				if isOpenAIWSTerminalEvent(terminalEventType) {
+					streamOps.complete(clientDisconnected)
+				}
 				return resultWithUsage(), streamEarlyErr
 			}
 			// Terminal 事件完整写出后直接结束，不等上游 EOF（见下方异步循环同款说明）。
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
 			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError) {
-				return finalizeStream()
+				result, err := finalizeStream()
+				if terminalEventType == "[DONE]" || isOpenAIWSTerminalEvent(terminalEventType) {
+					streamOps.complete(clientDisconnected)
+				}
+				return result, err
 			}
 		}
 		if result, err, done := handleScanErr(documentScanner.Err()); done {
@@ -971,6 +994,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			processSSELine(ev.line, len(events) == 0)
 			markEventProcessed(ev)
 			if streamEarlyErr != nil {
+				if isOpenAIWSTerminalEvent(terminalEventType) {
+					streamOps.complete(clientDisconnected)
+				}
 				return resultWithUsage(), streamEarlyErr
 			}
 			// Terminal 事件（response.completed 等）已完整写出后不再等上游 EOF：
@@ -979,6 +1005,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
 			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError) {
+				if terminalEventType == "[DONE]" || isOpenAIWSTerminalEvent(terminalEventType) {
+					streamOps.complete(clientDisconnected)
+				}
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}

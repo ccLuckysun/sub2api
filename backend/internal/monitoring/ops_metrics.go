@@ -2,9 +2,25 @@ package monitoring
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+const (
+	opsNativeHistogramBucketFactor     = 1.1
+	opsNativeHistogramMaxBucketNumber  = uint32(160)
+	opsNativeHistogramMinResetDuration = time.Hour
+)
+
+func opsHistogramOpts(name, help string, buckets []float64) prometheus.HistogramOpts {
+	return prometheus.HistogramOpts{
+		Name: name, Help: help, Buckets: buckets,
+		NativeHistogramBucketFactor:     opsNativeHistogramBucketFactor,
+		NativeHistogramMaxBucketNumber:  opsNativeHistogramMaxBucketNumber,
+		NativeHistogramMinResetDuration: opsNativeHistogramMinResetDuration,
+	}
+}
 
 // OpsDurationBuckets returns the explicit M-1/M-11 finite boundaries in seconds.
 func OpsDurationBuckets() []float64 {
@@ -19,28 +35,33 @@ func OpsBodyBuckets() []float64 {
 // OpsMetrics holds V2 collectors registered exclusively with the supplied
 // registerer. Callers must use the bounded labels defined by the V2 contract.
 type OpsMetrics struct {
-	RequestPhase                *prometheus.HistogramVec
-	TransferBytes               *prometheus.CounterVec
-	RequestBody                 *prometheus.HistogramVec
-	UpstreamRequests            *prometheus.CounterVec
-	ModelRequests               *prometheus.CounterVec
-	Attempts                    *prometheus.CounterVec
-	AccountSwitches             prometheus.Counter
-	ClientAbort                 *prometheus.CounterVec
-	Coverage                    *prometheus.GaugeVec
-	GatewayRequests             *prometheus.CounterVec
-	UpstreamTTFT                *prometheus.HistogramVec
-	GatewayRequestDuration      prometheus.Histogram
-	AppDBConnections            *prometheus.GaugeVec
-	AppRedisUp                  prometheus.Gauge
-	AppAccountsActive           prometheus.Gauge
-	AppAccountsConcurrencyCap   prometheus.Gauge
-	AppConcurrencyQueueDepth    prometheus.Gauge
-	WSActiveConnections         *prometheus.GaugeVec
-	WSConnectionsTotal          *prometheus.CounterVec
+	RequestPhase              *prometheus.HistogramVec
+	OpsRecordedRequests       *prometheus.CounterVec
+	TransferBytes             *prometheus.CounterVec
+	RequestBody               *prometheus.HistogramVec
+	UpstreamRequests          *prometheus.CounterVec
+	ModelRequests             *prometheus.CounterVec
+	Attempts                  *prometheus.CounterVec
+	AccountSwitches           prometheus.Counter
+	ClientAbort               *prometheus.CounterVec
+	Coverage                  *prometheus.GaugeVec
+	GatewayRequests           *prometheus.CounterVec
+	UpstreamTTFT              *prometheus.HistogramVec
+	GatewayRequestDuration    *prometheus.HistogramVec
+	FirstContentToken         *prometheus.HistogramVec
+	RequestPhaseMax           *prometheus.GaugeVec
+	RequestBodyMax            *prometheus.GaugeVec
+	FirstContentTokenMax      *prometheus.GaugeVec
+	AppDBConnections          *prometheus.GaugeVec
+	AppRedisUp                prometheus.Gauge
+	AppAccountsActive         prometheus.Gauge
+	AppAccountsConcurrencyCap prometheus.Gauge
+	AppConcurrencyQueueDepth  prometheus.Gauge
+	WSActiveConnections       *prometheus.GaugeVec
+	WSConnectionsTotal        *prometheus.CounterVec
 }
 
-// NewOpsMetrics registers M-1 through M-19 without touching the default registry.
+// NewOpsMetrics registers the V2 collectors without touching the default registry.
 // Registration failures (including duplicates) return errors, never panic.
 // Collectors registered by this call are removed if a later registration fails.
 func NewOpsMetrics(reg prometheus.Registerer) (*OpsMetrics, error) {
@@ -48,18 +69,23 @@ func NewOpsMetrics(reg prometheus.Registerer) (*OpsMetrics, error) {
 		return nil, fmt.Errorf("ops metrics: nil registerer")
 	}
 	m := &OpsMetrics{
-		RequestPhase:              prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "sub2api_request_phase_seconds", Help: "Gateway request phase durations in seconds; headers_end overlaps other phases.", Buckets: OpsDurationBuckets()}, []string{"phase"}),
+		OpsRecordedRequests:       prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_ops_recorded_requests_total", Help: "Total HTTP requests and WebSocket turns with recorded request phases, by transport."}, []string{"transport"}),
+		RequestPhase:              prometheus.NewHistogramVec(opsHistogramOpts("sub2api_request_phase_seconds", "Gateway request phase durations in seconds; headers_end overlaps other phases.", OpsDurationBuckets()), []string{"phase", "endpoint_class"}),
 		TransferBytes:             prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_transfer_bytes_total", Help: "Actual transferred bytes by direction."}, []string{"direction"}),
-		RequestBody:               prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "sub2api_request_body_bytes", Help: "Actual request body bytes read, including partial reads.", Buckets: OpsBodyBuckets()}, []string{"endpoint_class"}),
+		RequestBody:               prometheus.NewHistogramVec(opsHistogramOpts("sub2api_request_body_bytes", "Actual request body bytes read, including partial reads.", OpsBodyBuckets()), []string{"endpoint_class"}),
 		UpstreamRequests:          prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_upstream_requests_total", Help: "Finished logical upstream attempts."}, []string{"account", "result", "failure_reason"}),
 		ModelRequests:             prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_model_requests_total", Help: "Finished logical upstream attempts by original request model class."}, []string{"model_class", "result"}),
 		Attempts:                  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_attempts_total", Help: "Gateway requests by attempt outcome."}, []string{"outcome"}),
 		AccountSwitches:           prometheus.NewCounter(prometheus.CounterOpts{Name: "sub2api_account_switches_total", Help: "Cross-account switches, excluding same-account retries."}),
 		ClientAbort:               prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_client_abort_total", Help: "Client cancellations by request stage."}, []string{"stage"}),
-		Coverage:                  prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sub2api_metric_coverage_ratio", Help: "Per-minute gateway instrumentation coverage; -1 means no samples."}, []string{"kind"}),
+		Coverage:                  prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sub2api_metric_coverage_ratio", Help: "Rolling gateway instrumentation coverage; -1 means no samples."}, []string{"kind"}),
 		GatewayRequests:           prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_gateway_requests_total", Help: "Finished gateway requests, including zero-attempt failures."}, []string{"result", "failure_reason"}),
-		UpstreamTTFT:              prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "sub2api_upstream_ttft_seconds", Help: "Final consumed response first-byte latency per logical attempt.", Buckets: OpsDurationBuckets()}, []string{"account"}),
-		GatewayRequestDuration:    prometheus.NewHistogram(prometheus.HistogramOpts{Name: "sub2api_gateway_request_duration_seconds", Help: "Total gateway request duration in seconds across the six exclusive phases.", Buckets: RequestDurationBuckets()}),
+		UpstreamTTFT:              prometheus.NewHistogramVec(opsHistogramOpts("sub2api_upstream_ttft_seconds", "Final consumed response first-byte latency per logical attempt.", OpsDurationBuckets()), []string{"account", "endpoint_class"}),
+		GatewayRequestDuration:    prometheus.NewHistogramVec(opsHistogramOpts("sub2api_gateway_request_duration_seconds", "Total gateway request duration in seconds across the six exclusive phases.", RequestDurationBuckets()), []string{"endpoint_class"}),
+		FirstContentToken:         prometheus.NewHistogramVec(opsHistogramOpts("sub2api_first_content_token_seconds", "End-to-end latency from gateway request entry to first non-empty content token in seconds (native histogram).", nil), []string{"endpoint_class"}),
+		RequestPhaseMax:           prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sub2api_request_phase_max_seconds", Help: "Rolling 1-minute max duration per gateway request phase and endpoint class in seconds."}, []string{"phase", "endpoint_class"}),
+		RequestBodyMax:            prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sub2api_request_body_max_bytes", Help: "Rolling 1-minute max observed request body size per endpoint class in bytes."}, []string{"endpoint_class"}),
+		FirstContentTokenMax:      prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sub2api_first_content_token_max_seconds", Help: "Rolling 1-minute max end-to-end first content token latency per endpoint class in seconds."}, []string{"endpoint_class"}),
 		AppDBConnections:          prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sub2api_app_db_connections", Help: "Current database connection pool counts by state."}, []string{"state"}),
 		AppRedisUp:                prometheus.NewGauge(prometheus.GaugeOpts{Name: "sub2api_app_redis_up", Help: "Whether Redis ping succeeded (1 = up, 0 = down)."}),
 		AppAccountsActive:         prometheus.NewGauge(prometheus.GaugeOpts{Name: "sub2api_app_accounts_active", Help: "Number of active non-deleted upstream accounts."}),
@@ -88,6 +114,11 @@ func NewOpsMetrics(reg prometheus.Registerer) (*OpsMetrics, error) {
 		m.AppConcurrencyQueueDepth,
 		m.WSActiveConnections,
 		m.WSConnectionsTotal,
+		m.FirstContentToken,
+		m.RequestPhaseMax,
+		m.RequestBodyMax,
+		m.FirstContentTokenMax,
+		m.OpsRecordedRequests,
 	}
 	for i, c := range collectors {
 		if err := reg.Register(c); err != nil {
@@ -97,7 +128,7 @@ func NewOpsMetrics(reg prometheus.Registerer) (*OpsMetrics, error) {
 			return nil, fmt.Errorf("register ops metric M-%d: %w", i+1, err)
 		}
 	}
-	for _, kind := range []string{"request", "account", "bytes", "user"} {
+	for _, kind := range []string{"request", "account", "bytes", "user", "body_bytes"} {
 		m.Coverage.WithLabelValues(kind).Set(-1)
 	}
 	for _, state := range []string{"active", "idle"} {
