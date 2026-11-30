@@ -214,6 +214,9 @@ func (s *GatewayService) ForwardAsResponses(
 	}
 
 	ops.use(resp)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+	}
 
 	// 13. Handle normal response (convert Anthropic → Responses)
 	var result *ForwardResult
@@ -354,6 +357,10 @@ func mergeAnthropicUsage(dst *ClaudeUsage, src apicompat.AnthropicUsage) {
 	if src.OutputTokens > 0 {
 		dst.OutputTokens = src.OutputTokens
 	}
+	if src.OutputTokensDetails != nil {
+		dst.thinkingTokens = src.OutputTokensDetails.ThinkingTokens
+		dst.thinkingTokensPresent = true
+	}
 }
 
 func normalizeAnthropicPromptTotal(usage *ClaudeUsage, promptTokens int, promptCacheMissTokens *int) {
@@ -427,6 +434,9 @@ func normalizeAnthropicEventUsageForResponses(event *apicompat.AnthropicStreamEv
 		dst.CacheCreationInputTokens = usage.CacheCreationInputTokens
 		dst.CacheCreationInputTokensPresent = true
 		dst.CacheCreation = nil
+		if usage.thinkingTokensPresent {
+			dst.OutputTokensDetails = &apicompat.AnthropicOutputTokensDetails{ThinkingTokens: usage.thinkingTokens}
+		}
 	}
 	normalize(event.Usage)
 	if event.Message != nil {
@@ -657,6 +667,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	state.Model = originalModel
 	state.PreserveThinkingSignatures = isClaude55SignedThinkingModel(mappedModel)
 	clientToolRestorer := apicompat.NewResponsesClientToolStreamRestorer(clientToolMapping)
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	var usage ClaudeUsage
 	var firstTokenMs *int
 	contentToken := newForwardContentToken(nil, c)
@@ -687,21 +698,6 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
-		contentToken.anthropicEvent(event)
-		if firstChunk {
-			firstChunk = false
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
-		}
-
-		// Extract usage from message_delta
-		if event.Type == "message_delta" && event.Usage != nil {
-			mergeAnthropicUsage(&usage, *event.Usage)
-		}
-		// Also capture usage from message_start
-		if event.Type == "message_start" && event.Message != nil {
-			mergeAnthropicUsage(&usage, event.Message.Usage)
-		}
 		if stream.clientDisconnected {
 			return
 		}
@@ -789,8 +785,9 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			continue
 		}
 
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+		rawBytes := streamEventBytes(payload)
+		var rawEvent apicompat.AnthropicStreamEvent
+		if err := json.Unmarshal(rawBytes, &rawEvent); err != nil {
 			logger.L().Warn("forward_as_responses stream: failed to parse event",
 				zap.Error(err),
 				zap.String("request_id", requestID),
@@ -799,17 +796,54 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			continue
 		}
 
-		observer.ObserveAnthropic([]byte(payload))
-		stream.observe(&event, payload)
+		// Observe original upstream event once before tool-name restoration
+		// (restorer may buffer or split chunks across events).
+		observer.ObserveAnthropic(rawBytes)
+		stream.observe(&rawEvent, payload)
 		if stream.upstreamErrType != "" {
 			break
 		}
-		processEvent(&event)
-		if event.Type == "message_stop" && !stream.clientDisconnected {
+		contentToken.anthropicEvent(&rawEvent)
+		if firstChunk {
+			firstChunk = false
+			ms := int(time.Since(startTime).Milliseconds())
+			firstTokenMs = &ms
+		}
+		if rawEvent.Type == "message_delta" && rawEvent.Usage != nil {
+			mergeAnthropicUsage(&usage, *rawEvent.Usage)
+		}
+		if rawEvent.Type == "message_start" && rawEvent.Message != nil {
+			mergeAnthropicUsage(&usage, rawEvent.Message.Usage)
+		}
+
+		if toolNameRestorer == nil {
+			processEvent(&rawEvent)
+		} else {
+			var restored [2][]byte
+			n := toolNameRestorer.restoreInto(rawBytes, &restored)
+			for _, restoredPayload := range restored[:n] {
+				if bytes.Equal(restoredPayload, rawBytes) {
+					processEvent(&rawEvent)
+					continue
+				}
+				var event apicompat.AnthropicStreamEvent
+				if err := json.Unmarshal(restoredPayload, &event); err != nil {
+					logger.L().Warn("forward_as_responses stream: failed to parse event",
+						zap.Error(err),
+						zap.String("request_id", requestID),
+						zap.String("event_type", eventType),
+					)
+					continue
+				}
+				processEvent(&event)
+			}
+		}
+		if rawEvent.Type == "message_stop" && !stream.clientDisconnected {
 			markForwardResponseComplete(nil, c, resp.Body)
 		}
 	}
 
+	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processEvent)
 	return finalizeStream()
 }
 

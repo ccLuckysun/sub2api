@@ -206,6 +206,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	}
 
 	ops.use(resp)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+	}
 
 	// 13. Handle normal response
 	// Read Anthropic SSE → convert to Responses events → convert to CC format
@@ -432,6 +435,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	anthState.Model = originalModel
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
@@ -490,21 +494,6 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			c.Writer.Flush()
 			return
 		}
-		contentToken.anthropicEvent(event)
-		if firstChunk {
-			firstChunk = false
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
-		}
-
-		// Extract usage from message_delta
-		if event.Type == "message_delta" && event.Usage != nil {
-			mergeAnthropicUsage(&usage, *event.Usage)
-		}
-		// Also capture usage from message_start (carries cache fields)
-		if event.Type == "message_start" && event.Message != nil {
-			mergeAnthropicUsage(&usage, event.Message.Usage)
-		}
 		if stream.clientDisconnected {
 			return
 		}
@@ -547,26 +536,61 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			continue
 		}
 
-		var event apicompat.AnthropicStreamEvent
-		if err := json.Unmarshal([]byte(payload), &event); err != nil {
+		rawBytes := streamEventBytes(payload)
+		var rawEvent apicompat.AnthropicStreamEvent
+		if err := json.Unmarshal(rawBytes, &rawEvent); err != nil {
 			continue
 		}
 
 		// Forward received usage regardless of the client stream_options.
 		// The intermediate Responses converter synthesizes usage even when absent.
-		ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, payload)
+		ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&rawEvent, payload)
 
-		observer.ObserveAnthropic([]byte(payload))
-		stream.observe(&event, payload)
+		// Observe original upstream event once before tool-name restoration
+		// (restorer may buffer or split chunks across events).
+		observer.ObserveAnthropic(rawBytes)
+		stream.observe(&rawEvent, payload)
 		if stream.upstreamErrType != "" {
 			break
 		}
-		processAnthropicEvent(&event)
-		if event.Type == "message_stop" && !stream.clientDisconnected {
+		if rawEvent.Type != "ping" {
+			contentToken.anthropicEvent(&rawEvent)
+			if firstChunk {
+				firstChunk = false
+				ms := int(time.Since(startTime).Milliseconds())
+				firstTokenMs = &ms
+			}
+			if rawEvent.Type == "message_delta" && rawEvent.Usage != nil {
+				mergeAnthropicUsage(&usage, *rawEvent.Usage)
+			}
+			if rawEvent.Type == "message_start" && rawEvent.Message != nil {
+				mergeAnthropicUsage(&usage, rawEvent.Message.Usage)
+			}
+		}
+
+		if toolNameRestorer == nil {
+			processAnthropicEvent(&rawEvent)
+		} else {
+			var restored [2][]byte
+			n := toolNameRestorer.restoreInto(rawBytes, &restored)
+			for _, restoredPayload := range restored[:n] {
+				if bytes.Equal(restoredPayload, rawBytes) {
+					processAnthropicEvent(&rawEvent)
+					continue
+				}
+				var event apicompat.AnthropicStreamEvent
+				if err := json.Unmarshal(restoredPayload, &event); err != nil {
+					continue
+				}
+				processAnthropicEvent(&event)
+			}
+		}
+		if rawEvent.Type == "message_stop" && !stream.clientDisconnected {
 			markForwardResponseComplete(nil, c, resp.Body)
 		}
 	}
 
+	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processAnthropicEvent)
 	if failure := stream.failure(); failure != nil {
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {
 			writeAnthropicCompatCCStreamFailure(c, failure)
