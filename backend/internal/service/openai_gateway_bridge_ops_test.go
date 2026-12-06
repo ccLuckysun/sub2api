@@ -447,7 +447,7 @@ func TestOpenAIWSHTTPBridgeObservesClientStreamMode(t *testing.T) {
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 			payload := []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-4o","stream":%t,"input":"hello"}`, stream))
-			_, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "gpt-4o", "", "", "", "", 1, func([]byte) error { return nil })
+			_, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "gpt-4o", "", "", "", "", 1, nil, func([]byte) error { return nil })
 			require.NoError(t, err)
 			require.True(t, rec.ResponseCompleted())
 			rec.Finalize(monitoring.FinalizeInput{Status: http.StatusSwitchingProtocols})
@@ -494,7 +494,7 @@ func TestResponsesChatFallbackDownstreamAbort(t *testing.T) {
 			attempt.UseResponseFor(handle)
 			resp.Body = monitoring.ObserveResponseBody(rec, attempt, handle, resp.Body)
 			svc := OpenAIGatewayService{cfg: &config.Config{}}
-			result, err := svc.streamChatCompletionsAsResponses(ctx, c, resp, "gpt-4o", nil, nil, false, nil, "gpt-4o", "gpt-4o", nil, nil, time.Now())
+			result, err := svc.streamChatCompletionsAsResponses(ctx, c, resp, nil, "gpt-4o", nil, nil, false, nil, "gpt-4o", "gpt-4o", nil, nil, time.Now())
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 			require.True(t, w.failed)
@@ -519,7 +519,7 @@ func TestResponsesChatFallbackDownstreamAbortThenScanError(t *testing.T) {
 	c.Request = httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)
 	resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: &streamReadCloser{payload: []byte(strings.Split(bridgeOpsChatSSE, "data: [DONE]")[0]), err: io.ErrUnexpectedEOF}}
 	svc := OpenAIGatewayService{cfg: &config.Config{}}
-	result, err := svc.streamChatCompletionsAsResponses(ctx, c, resp, "gpt-4o", nil, nil, false, nil, "gpt-4o", "gpt-4o", nil, nil, time.Now())
+	result, err := svc.streamChatCompletionsAsResponses(ctx, c, resp, nil, "gpt-4o", nil, nil, false, nil, "gpt-4o", "gpt-4o", nil, nil, time.Now())
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.True(t, w.failed)
 	require.NoError(t, ctx.Err())
