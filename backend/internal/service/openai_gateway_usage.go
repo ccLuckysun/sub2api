@@ -1075,7 +1075,7 @@ func (s *OpenAIGatewayService) filterCNProviderBillingModelCandidates(ctx contex
 		return candidates
 	}
 	return dropUnpricedClaudeBillingCandidates(candidates, func(model string) bool {
-		return compositeAliasHasExplicitChannelPrice(s.resolveOpenAIChannelPricing(ctx, model, apiKey), model)
+		return hasExplicitChannelOrGroupRate(s.resolveOpenAIChannelPricing(ctx, model, apiKey))
 	})
 }
 

@@ -216,8 +216,9 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 		return nil, err
 	}
 
-	// 执行请求
+	// 执行请求（按配置对上游 JSON 请求体做 gzip 压缩）
 	client := s.httpClientForUpstreamRequest(entry.client, req)
+	client = s.httpClientWithGzip(client)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
 	if err != nil {
@@ -279,6 +280,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	}
 
 	client := s.httpClientForUpstreamRequest(entry.client, req)
+	client = s.httpClientWithGzip(client)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
 	if err != nil {
@@ -333,6 +335,21 @@ func (b *opsIdentityBody) OpsResponseHandle() *monitoring.OpsResponse {
 
 // doUpstreamRequest owns cancellation for one attempt, without cancelling the
 // caller's context (which may be detached for billing or reused for retries).
+func observeUpstreamWireRequest(req *http.Request, transport http.RoundTripper) *http.Request {
+	if fallback, ok := transport.(*grokAccessDeniedFallbackTransport); ok {
+		transport = fallback.base
+	}
+	if _, pendingCompression := transport.(*upstreamRequestGzipTransport); pendingCompression {
+		return req
+	}
+	if monitoring.AttemptFromContext(req.Context()) == nil {
+		return req
+	}
+	wire := req.WithContext(req.Context())
+	observeHTTPUpstreamOps(func() { monitoring.ObserveHTTPRequest(monitoring.RecorderFromContext(wire.Context()), wire) })
+	return wire
+}
+
 func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...time.Duration) (*http.Response, error) {
 	var drainTimeout time.Duration
 	if len(drainTimeouts) > 0 {
@@ -347,10 +364,9 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 			service.NoteHTTPUpstreamProxyConnectResponse(ctx, 0)
 			handle = attempt.Sent()
 			ctx = context.WithValue(ctx, upstreamOpsHandleKey{}, handle)
-			monitoring.ObserveHTTPRequest(rec, req)
 		})
 	}
-	resp, err := servertiming.Do(client, req.WithContext(ctx))
+	resp, err := servertiming.Do(client, observeUpstreamWireRequest(req.WithContext(ctx), client.Transport))
 	if err != nil {
 		observeHTTPUpstreamOps(func() { attempt.BodyDoneFor(handle, err) })
 		cancel()
@@ -492,10 +508,9 @@ func (t *grokAccessDeniedFallbackTransport) RoundTrip(req *http.Request) (*http.
 	if attempt != nil {
 		observeHTTPUpstreamOps(func() {
 			fallbackHandle = attempt.Sent()
-			monitoring.ObserveHTTPRequest(rec, fallbackReq)
 		})
 	}
-	fallbackResp, fallbackErr := t.base.RoundTrip(fallbackReq)
+	fallbackResp, fallbackErr := t.base.RoundTrip(observeUpstreamWireRequest(fallbackReq, t.base))
 	if fallbackErr != nil {
 		observeHTTPUpstreamOps(func() { attempt.BodyDoneFor(fallbackHandle, fallbackErr) })
 		slog.Debug("grok_cli_access_denied_api_fallback_failed", "path", req.URL.EscapedPath(), "error", fallbackErr)

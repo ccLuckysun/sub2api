@@ -1135,9 +1135,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", retryLimit),
+								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
+								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 							}, failoverErr)
 							reqLog.Warn("openai.pool_mode_same_account_retry", retryFields...)
 							select {
@@ -1788,9 +1789,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
 								zap.Int64("account_id", account.ID),
 								zap.Int("upstream_status", failoverErr.StatusCode),
-								zap.Int("retry_limit", retryLimit),
+								zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
+								zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 							}, failoverErr)
 							reqLog.Warn("openai_messages.pool_mode_same_account_retry", retryFields...)
 							select {
@@ -3138,16 +3140,41 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		if decision.Matched {
+			if strings.TrimSpace(decision.TargetPlatform) == "" && len(decision.CandidatePlatforms) > 0 {
+				wsCandidates := make([]string, 0, len(decision.CandidatePlatforms))
+				for _, candidate := range decision.CandidatePlatforms {
+					if isResponsesWebSocketCompositePlatform(candidate) {
+						wsCandidates = append(wsCandidates, candidate)
+					}
+				}
+				if len(wsCandidates) == 0 {
+					closeRejectedTurn(http.StatusForbidden, coderws.StatusPolicyViolation, "Responses WebSocket API only supports OpenAI-compatible models for composite groups")
+					return
+				}
+				if len(wsCandidates) == 1 {
+					decision.Source = service.CompositeRouteSourceAccount
+					decision.TargetPlatform = wsCandidates[0]
+					decision.CandidatePlatforms = nil
+					if strings.TrimSpace(decision.UpstreamModel) == "" {
+						decision.UpstreamModel = decision.PublicModel
+					}
+				} else {
+					decision.CandidatePlatforms = wsCandidates
+				}
+			}
 			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
-			wsRouteModel = decision.UpstreamModel
+			if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" {
+				wsRouteModel = upstreamModel
+			}
 		}
 	}
 	ctx = c.Request.Context()
 	if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
-		platform, ok := service.ResolvedTargetPlatformFromContext(ctx)
-		if !ok || !isResponsesWebSocketCompositePlatform(platform) {
-			closeRejectedTurn(http.StatusForbidden, coderws.StatusPolicyViolation, "Responses WebSocket API only supports OpenAI-compatible models for composite groups")
-			return
+		if _, isPool := compositeAccountPoolCandidates(c); !isPool {
+			if platform, ok := service.ResolvedTargetPlatformFromContext(ctx); !ok || !isResponsesWebSocketCompositePlatform(platform) {
+				closeRejectedTurn(http.StatusForbidden, coderws.StatusPolicyViolation, "Responses WebSocket API only supports OpenAI-compatible models for composite groups")
+				return
+			}
 		}
 	}
 	previousResponseID := strings.TrimSpace(gjson.GetBytes(firstMessage, "previous_response_id").String())
@@ -3206,6 +3233,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 	// 解析渠道级模型映射
 	channelMappingWS, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, wsRouteModel)
+	if compositePoolAttemptPolicyApplies(c, apiKey) {
+		channelMappingWS = service.ChannelMappingResult{MappedModel: wsRouteModel}
+	}
 	wsForwardModel := openAIChannelForwardModel(channelMappingWS, wsRouteModel)
 
 	var currentUserRelease func()
@@ -3284,11 +3314,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// after acquiring turn slots, including the first account-selection wait.
 	// Restrict this extra check to the opt-in mode so standard-mode RPM checks
 	// are not charged a second time for the same request.
-	checkSimpleModeTurnBilling := func() error {
+	checkSimpleModeTurnBilling := func(turnBillingCtx context.Context) error {
 		if h.cfg == nil || h.cfg.RunMode != config.RunModeSimple || !h.cfg.SimpleModeKeyRateLimitEnabled {
 			return nil
 		}
-		if err := h.billingCacheService.CheckBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(ctx, apiKey)); err != nil {
+		if err := h.billingCacheService.CheckBillingEligibility(turnBillingCtx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(turnBillingCtx, apiKey)); err != nil {
 			status, _, _, _ := billingErrorDetails(err)
 			return service.NewOpenAIWSTurnAdmissionError(status, coderws.StatusPolicyViolation, "billing check failed", err)
 		}
@@ -3388,6 +3418,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
+	wsPoolDenials := newCompositePoolPlatformDenials()
 
 	for {
 		if ctx.Err() != nil {
@@ -3399,8 +3430,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		strictPreviousResponseAffinity := previousResponseID != "" && requestPlatform == service.PlatformOpenAI
 		schedulePreviousResponseCanMove := previousResponseCanMove && !strictPreviousResponseAffinity
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+		wsSelectionCtx, _ := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			ctx,
+			wsSelectionCtx,
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
@@ -3435,6 +3467,29 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		account := selection.Account
+		isPoolAttempt := compositePoolAttemptPolicyApplies(c, apiKey)
+		if isPoolAttempt {
+			attemptPolicyWS := evaluateCompositePoolAttemptPolicy(
+				ctx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, wsRouteModel, false)
+			if attemptPolicyWS.Failure.denied() {
+				releaseCompositePoolSelection(selection)
+				if attemptPolicyWS.Failure.deniesPlatform() {
+					wsPoolDenials.deny(account.Platform)
+				}
+				failedAccountIDs[account.ID] = struct{}{}
+				_, ok := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
+				if !ok {
+					if attemptPolicyWS.Failure.QuotaErr != nil {
+						status, _, _, _ := billingErrorDetails(attemptPolicyWS.Failure.QuotaErr)
+						closeRejectedTurn(status, coderws.StatusPolicyViolation, "billing check failed")
+					} else {
+						closeRejectedTurn(http.StatusServiceUnavailable, coderws.StatusTryAgainLater, "no available account")
+					}
+					return
+				}
+				continue
+			}
+		}
 		if strictPreviousResponseAffinity && !scheduleDecision.StickyPreviousHit {
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
@@ -3445,7 +3500,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				zap.String("schedule_layer", scheduleDecision.Layer),
 			)
 			writePreviousResponseNotFoundWSError(ctx, wsConn)
-			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "previous_response_not_found")
+			closeRejectedTurn(http.StatusBadRequest, coderws.StatusPolicyViolation, "previous_response_not_found")
 			return
 		}
 		accountMaxConcurrency := account.Concurrency
@@ -3519,7 +3574,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				accountReleaseFunc()
 			}
 			writeSecurityAuditWSError(ctx, wsConn, wsDecision)
-			closeOpenAIClientWS(wsConn, securityAuditWSCloseStatus(wsDecision), securityAuditWSCloseReason(wsDecision))
+			closeRejectedTurn(securityAuditStatus(wsDecision), securityAuditWSCloseStatus(wsDecision), securityAuditWSCloseReason(wsDecision))
 			return
 		}
 		// Account selection starts a fresh upstream attempt. Clear any model
@@ -3583,8 +3638,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// 后续 turn 的计费分组同样在 BeforeTurn 经认证缓存重取，使分组调价对
 		// 已打开的连接生效。
 		var turnBillingAPIKeys openAIWSTurnBillingAPIKeys
+		wsAttemptCtx := ctx
+		if isPoolAttempt {
+			wsAttemptCtx = compositePoolAttemptContext(ctx, account)
+		}
 		// Passthrough ingress does not invoke BeforeTurn for the first frame.
-		if err := checkSimpleModeTurnBilling(); err != nil {
+		if err := checkSimpleModeTurnBilling(wsAttemptCtx); err != nil {
 			wsExitErr, wsExitStatus = err, 0
 			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
 			return
@@ -3659,7 +3718,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					}
 					routeModel = wsRouteModel
 				}
-				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, routeModel)
+				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(wsAttemptCtx, apiKey.GroupID, routeModel)
 				mappedModelUnchanged := false
 				if previous := turnChannelMapping.Load(); previous != nil && previous.turn < turn {
 					mappedModelUnchanged = strings.TrimSpace(previous.mapping.MappedModel) == strings.TrimSpace(mapping.MappedModel)
@@ -3678,7 +3737,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// 长连接跨峰谷/倍率刷新防护：每个 turn 按当前时刻重装门并复核
 				// 当前账号，越线即要求客户端重连重选（连接绑定单一上游账号，
 				// 无法中途换号）。本 turn 的准入与计费共用同一 pricingAt。
-				turnBillingCtx := turnBillingAPIKeys.begin(ctx, h.apiKeyService, turn, apiKey)
+				turnBillingCtx := turnBillingAPIKeys.begin(wsAttemptCtx, h.apiKeyService, turn, apiKey)
 				turnCtx, turnAt := h.gatewayService.WithOpenAITurnPricingContext(turnBillingCtx, apiKey.GroupID)
 				if _, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(turnCtx, account); vetoed {
 					reqLog.Info("openai.websocket_turn_profit_vetoed",
@@ -3716,10 +3775,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
-				return checkSimpleModeTurnBilling()
+				return checkSimpleModeTurnBilling(wsAttemptCtx)
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
-				ctx := service.OpenAIWSTurnContext(ctx, c)
+				ctx := service.OpenAIWSTurnContext(wsAttemptCtx, c)
 				turnStart := getTurnStart(turn)
 				cyberBlockBody := takeCyberTurnBody(turn)
 				// 每次 attempt 都清 cyber mark；failover 链结束前保留 recorded guard，
@@ -3793,7 +3852,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, scheduleModel, openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, result)
-				quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
+				quotaPlatform := service.QuotaPlatform(wsAttemptCtx, apiKey)
 				sessionID := service.ExtractClientSessionID(c)
 				turnRecordPricingAt := turnPricing.currentOr(turnStart)
 				turnBillingAPIKey := turnBillingAPIKeys.forTurn(turn, apiKey)
@@ -3836,14 +3895,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 		// WebSocket 首包可能很大，hash 必须在 hooks 外算成字符串，避免 AfterTurn 闭包保活请求体。
 		requestPayloadHash = service.HashUsageRequestPayload(wsFirstMessage)
-		if preemptCtx, cleanupPreempt, armed := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(ctx, c, account, wsFirstMessage, wsConn); armed {
-			ctx = preemptCtx
-			defer cleanupPreempt()
-		}
+		var cleanupPreempt func()
+		ctx, wsAttemptCtx, cleanupPreempt = h.wsForwardContexts(ctx, c, selection, wsFirstMessage, wsConn, isPoolAttempt)
+		defer cleanupPreempt()
 
 		for {
-			markForwardedAccountSwitch(tracker.ActiveContext(ctx), &forwardedAccountID, account.ID)
-			err := h.gatewayService.ProxyResponsesWebSocketFromClient(ctx, c, wsConn, account, token, wsFirstMessage, hooks)
+			markForwardedAccountSwitch(tracker.ActiveContext(wsAttemptCtx), &forwardedAccountID, account.ID)
+			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 			wsExitErr, wsExitStatus = err, 0
 			if err == nil {
 				wsClosedNormal = true
@@ -3885,7 +3943,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						retryModPayload,
 					); retryDecision != nil && !retryDecision.AllowNextStage {
 						writeSecurityAuditWSError(ctx, wsConn, retryDecision)
-						closeOpenAIClientWS(wsConn, securityAuditWSCloseStatus(retryDecision), securityAuditWSCloseReason(retryDecision))
+						closeRejectedTurn(securityAuditStatus(retryDecision), securityAuditWSCloseStatus(retryDecision), securityAuditWSCloseReason(retryDecision))
 						return
 					}
 					reqLog.Warn("openai.websocket_current_turn_failover_retry",
@@ -3915,7 +3973,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					}
 					if sameAccDecision := checkSelectedAccountModeration(c, account.ID); sameAccDecision != nil && !sameAccDecision.AllowNextStage {
 						writeSecurityAuditWSError(ctx, wsConn, sameAccDecision)
-						closeOpenAIClientWS(wsConn, securityAuditWSCloseStatus(sameAccDecision), securityAuditWSCloseReason(sameAccDecision))
+						closeRejectedTurn(securityAuditStatus(sameAccDecision), securityAuditWSCloseStatus(sameAccDecision), securityAuditWSCloseReason(sameAccDecision))
 						return
 					}
 					setOpsSelectedAccount(c, account.ID, account.Platform)
@@ -4730,6 +4788,18 @@ func closeOpenAIClientWS(conn *coderws.Conn, status coderws.StatusCode, reason s
 	}
 	_ = conn.Close(status, reason)
 	_ = conn.CloseNow()
+}
+
+func (h *OpenAIGatewayHandler) wsForwardContexts(
+	ctx context.Context, c *gin.Context, selection *service.AccountSelectionResult, message []byte,
+	client interface{ Close(coderws.StatusCode, string) error }, pool bool,
+) (context.Context, context.Context, func()) {
+	connCtx, cleanup, _ := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(ctx, c, selection.Account, message, client)
+	attemptCtx := service.ContextWithSelectionProfitGate(connCtx, selection)
+	if pool {
+		attemptCtx = compositePoolAttemptContext(attemptCtx, selection.Account)
+	}
+	return connCtx, attemptCtx, cleanup
 }
 
 func openAIWSNextAttemptMessage(current, retryPayload []byte, retryCurrentTurn bool) ([]byte, bool) {
