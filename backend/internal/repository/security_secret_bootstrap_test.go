@@ -335,3 +335,20 @@ func TestGenerateHexSecretLengths(t *testing.T) {
 
 	require.NotEqual(t, v1, v2)
 }
+
+func TestMultiInstanceBootstrapRejectsMissingOrConflictingJWT(t *testing.T) {
+	client := newSecuritySecretTestClient(t)
+	cfg := &config.Config{MultiInstanceEnabled: true}
+	require.ErrorContains(t, ensureBootstrapSecrets(t.Context(), client, cfg), "multi-instance requires JWT_SECRET")
+	require.Zero(t, client.SecuritySecret.Query().CountX(t.Context()))
+	existing := strings.Repeat("a", 32)
+	client.SecuritySecret.Create().SetKey(securitySecretKeyJWT).SetValue(existing).SaveX(t.Context())
+	cfg.JWT.Secret = strings.Repeat("b", 32)
+	err := ensureBootstrapSecrets(t.Context(), client, cfg)
+	require.ErrorContains(t, err, "does not match persisted value")
+	require.NotContains(t, err.Error(), existing)
+	require.NotContains(t, err.Error(), cfg.JWT.Secret)
+	require.Equal(t, existing, client.SecuritySecret.Query().OnlyX(t.Context()).Value)
+	cfg.JWT.Secret = existing
+	require.NoError(t, ensureBootstrapSecrets(t.Context(), client, cfg))
+}

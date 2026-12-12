@@ -26,6 +26,8 @@ func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, userAcquired)
 
+	ctx = service.WithRegularSlotToken(ctx, "account", 10, "regular-account")
+	ctx = service.WithRegularSlotToken(ctx, "user", 20, "regular-user")
 	acquired, err := live.AcquireLiveLease(ctx, 10, 1, 20, 1, 30, "live-lease", true)
 	require.NoError(t, err)
 	require.True(t, acquired)
@@ -70,4 +72,53 @@ func TestLiveLeaseExpiresWithoutRefresh(t *testing.T) {
 	refreshed, err := live.RefreshLiveLease(ctx, 10, 20, 30, "expired-live")
 	require.NoError(t, err)
 	require.False(t, refreshed)
+}
+
+func TestLiveLeaseRequiresBothUnexpiredOwners(t *testing.T) {
+	for _, stale := range []string{"user", "account"} {
+		t.Run(stale, func(t *testing.T) {
+			c, r := newLeaseCache(t)
+			start := time.Unix(1900000000, 0)
+			r.SetTime(start)
+			ctx := t.Context()
+			for _, kind := range []string{"account", "user"} {
+				ok, err := c.lease(ctx, kind, 10, "acquire", kind+"-holder", 2)
+				require.NoError(t, err)
+				require.True(t, ok)
+				ctx = service.WithRegularSlotToken(ctx, kind, 10, kind+"-holder")
+			}
+			reject := func(request context.Context) {
+				t.Helper()
+				ok, err := c.AcquireLiveLease(request, 10, 2, 10, 2, 30, "unexpected", true)
+				require.NoError(t, err)
+				require.False(t, ok)
+				n, err := c.rdb.Exists(ctx, liveAccountSlotKey(10), liveUserSlotKey(10), liveAPIKeySlotKey(30)).Result()
+				require.NoError(t, err)
+				require.Zero(t, n, "a failed handoff must not populate any dimension")
+			}
+			reject(t.Context())
+			reject(service.WithRegularSlotToken(ctx, stale, 10, "not-an-owner"))
+			r.SetTime(start.Add(40 * time.Second))
+			other := "user"
+			if stale == "user" {
+				other = "account"
+			}
+			ok, err := c.RefreshSlot(ctx, other, 10, other+"-holder")
+			require.NoError(t, err)
+			require.True(t, ok)
+			// Another process is active in the same dimension when ours expires.
+			ok, err = c.lease(ctx, stale, 10, "acquire", "successor", 2)
+			require.NoError(t, err)
+			require.True(t, ok)
+			r.SetTime(start.Add(61 * time.Second))
+			reject(ctx)
+			ok, err = c.RefreshSlot(ctx, stale, 10, "successor")
+			require.NoError(t, err)
+			require.True(t, ok)
+			fresh := service.WithRegularSlotToken(ctx, stale, 10, "successor")
+			ok, err = c.AcquireLiveLease(fresh, 10, 1, 10, 1, 30, "valid", true)
+			require.NoError(t, err)
+			require.True(t, ok)
+		})
+	}
 }

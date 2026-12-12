@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
@@ -52,6 +53,15 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		h.errorResponse(c, status, code, message)
 		return
 	}
+
+	wsSession := lifecycle.BeginWebSocket(c.Request.Context())
+	if wsSession == nil {
+		wsObs.MarkRejected()
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	defer wsSession.End()
+	c.Request = c.Request.WithContext(wsSession.Context())
 
 	reqLog := requestLogger(c, "handler.openai_gateway.grok_realtime")
 	model := c.Query("model")
@@ -158,6 +168,7 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 		wsObs.MarkClosed(wsClosedNormal)
 		_ = conn.CloseNow()
 	}()
+	wsSession.Attach(conn)
 
 	started := time.Now()
 	audioObserved, proxyErr := h.gatewayService.ProxyGrokRealtimeConn(c.Request.Context(), c, conn, upstream)

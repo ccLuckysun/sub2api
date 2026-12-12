@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -98,8 +99,9 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 		return
 	}
 
+	scope := service.WithLiveSlotTracking(c.Request.Context())
 	userRelease, acquired, err := h.concurrencyHelper.TryAcquireUserSlot(
-		c.Request.Context(),
+		scope,
 		subject.UserID,
 		subject.Concurrency,
 	)
@@ -114,7 +116,7 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 	defer userRelease()
 
 	identity := liveCallIdentity(c, apiKey, subject.UserID, subscription)
-	liveCtx := service.WithAccountModerationHook(c.Request.Context(), func(accountID int64) error {
+	liveCtx := service.WithAccountModerationHook(scope, func(accountID int64) error {
 		if d := checkSelectedAccountModeration(c, accountID); d != nil && !d.AllowNextStage {
 			return &accountModerationBlockedError{decision: d}
 		}
@@ -247,6 +249,15 @@ func (h *OpenAIGatewayHandler) LiveSideband(c *gin.Context) {
 		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Live call not found")
 		return
 	}
+	wsSession := lifecycle.BeginWebSocket(c.Request.Context())
+	if wsSession == nil {
+		wsObs.MarkRejected()
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	defer wsSession.End()
+	c.Request = c.Request.WithContext(wsSession.Context())
+
 	downstream, err := coderws.Accept(c.Writer, c.Request, &coderws.AcceptOptions{
 		InsecureSkipVerify: true,
 	})
@@ -260,6 +271,7 @@ func (h *OpenAIGatewayHandler) LiveSideband(c *gin.Context) {
 		wsObs.MarkClosed(wsClosedNormal)
 		_ = downstream.CloseNow()
 	}()
+	wsSession.Attach(downstream)
 	if proxyErr := h.gatewayService.ProxyLiveSideband(c.Request.Context(), record, downstream); proxyErr != nil {
 		if isNormalWSClose(proxyErr) {
 			wsClosedNormal = true

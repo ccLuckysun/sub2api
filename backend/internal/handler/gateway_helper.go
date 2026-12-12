@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -194,7 +195,9 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	releaseOnce := func() {
 		once.Do(releaseFunc)
 	}
-	stop := context.AfterFunc(ctx, releaseOnce)
+	// A disconnected client can still be draining its upstream for billing.
+	// Gateway scopes defer fallback release until the handler exits.
+	stop := context.AfterFunc(pkghttputil.ConcurrencyReleaseContext(ctx), releaseOnce)
 
 	return func() {
 		_ = stop()
@@ -202,24 +205,15 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	}
 }
 
-// IncrementWaitCount increments the wait count for a user
-func (h *ConcurrencyHelper) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
-	return h.concurrencyService.IncrementWaitCount(ctx, userID, maxWait)
-}
-
-// DecrementWaitCount decrements the wait count for a user
-func (h *ConcurrencyHelper) DecrementWaitCount(ctx context.Context, userID int64) {
-	h.concurrencyService.DecrementWaitCount(ctx, userID)
-}
-
-// IncrementAccountWaitCount increments the wait count for an account
-func (h *ConcurrencyHelper) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	return h.concurrencyService.IncrementAccountWaitCount(ctx, accountID, maxWait)
-}
-
-// DecrementAccountWaitCount decrements the wait count for an account
-func (h *ConcurrencyHelper) DecrementAccountWaitCount(ctx context.Context, accountID int64) {
-	h.concurrencyService.DecrementAccountWaitCount(ctx, accountID)
+// Keep the waiter scoped to this polling attempt, including cancellation,
+// full queues, early returns and panics. An acquired slot has its own lifetime.
+func (h *ConcurrencyHelper) acquireAccountSlotWithWaitPlan(c *gin.Context, accountID int64, plan *service.AccountWaitPlan, isStream bool, streamStarted *bool) (func(), error) {
+	releaseWait, allowed := h.concurrencyService.BeginAccountWait(c.Request.Context(), accountID, plan.MaxWaiting)
+	if !allowed {
+		return nil, &WaitQueueFullError{SlotType: "account"}
+	}
+	defer releaseWait()
+	return h.AcquireAccountSlotWithWaitTimeout(c, accountID, plan.MaxConcurrency, plan.Timeout, isStream, streamStarted)
 }
 
 // TryAcquireUserSlot 尝试立即获取用户并发槽位。
@@ -255,14 +249,11 @@ func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWait(ctx context.Context
 	if queueLimit < 1 {
 		queueLimit = 1
 	}
-	canWait, err := h.IncrementWaitCount(ctx, userID, queueLimit)
-	if err != nil {
-		return nil, err
-	}
+	releaseWait, canWait := h.concurrencyService.BeginUserWait(ctx, userID, queueLimit)
 	if !canWait {
 		return nil, &WaitQueueFullError{SlotType: "user"}
 	}
-	defer h.DecrementWaitCount(ctx, userID)
+	defer releaseWait()
 
 	releaseFunc, err = h.waitForUserSlot(ctx, userID, maxConcurrency, timeout)
 	if err != nil {
@@ -354,14 +345,11 @@ func (h *ConcurrencyHelper) acquireUserSlotWithWaitTimeout(c *gin.Context, userI
 	if queueLimit < 1 {
 		queueLimit = 1
 	}
-	canWait, err := h.IncrementWaitCount(ctx, userID, queueLimit)
-	if err != nil {
-		return nil, err
-	}
+	releaseWait, canWait := h.concurrencyService.BeginUserWait(ctx, userID, queueLimit)
 	if !canWait {
 		return nil, &WaitQueueFullError{SlotType: "user"}
 	}
-	defer h.DecrementWaitCount(ctx, userID)
+	defer releaseWait()
 
 	// Need to wait - handle streaming ping if needed
 	releaseFunc, err = h.waitForSlotWithPingTimeout(c, "user", userID, maxConcurrency, timeout, isStream, streamStarted, false)

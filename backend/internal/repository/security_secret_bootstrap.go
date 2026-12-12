@@ -33,12 +33,18 @@ func ensureBootstrapSecrets(ctx context.Context, client *ent.Client, cfg *config
 	}
 
 	cfg.JWT.Secret = strings.TrimSpace(cfg.JWT.Secret)
+	if cfg.MultiInstanceEnabled && cfg.JWT.Secret == "" {
+		return errors.New("multi-instance requires JWT_SECRET")
+	}
 	if cfg.JWT.Secret != "" {
 		storedSecret, err := createSecuritySecretIfAbsent(ctx, client, securitySecretKeyJWT, cfg.JWT.Secret)
 		if err != nil {
 			return fmt.Errorf("persist jwt secret: %w", err)
 		}
 		if storedSecret != cfg.JWT.Secret {
+			if cfg.MultiInstanceEnabled {
+				return errors.New("multi-instance JWT_SECRET does not match persisted value")
+			}
 			log.Println("Warning: configured JWT secret mismatches persisted value; using persisted secret for cross-instance consistency.")
 		}
 		cfg.JWT.Secret = storedSecret

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Top-level GOFLAGS include -json for the event collector. Ent runs its own
+# "go list -f" during schema tests, which is incompatible with that output flag.
+unset GOFLAGS
+exec "$@"

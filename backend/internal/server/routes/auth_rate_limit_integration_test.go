@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/testutil/labredis"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
@@ -46,6 +47,9 @@ func TestAuthRegisterRateLimitThresholdHitReturns429(t *testing.T) {
 
 func startAuthRouteRedis(t *testing.T, ctx context.Context) *redis.Client {
 	t.Helper()
+	if os.Getenv("SUB2LAB_RUN") != "" {
+		return labredis.Connect(t, 14)
+	}
 	ensureAuthRouteDockerAvailable(t)
 
 	redisContainer, err := tcredis.Run(ctx, authRouteRedisImageTag)

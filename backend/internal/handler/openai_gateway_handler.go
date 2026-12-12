@@ -20,6 +20,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -2875,35 +2876,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		return wrapReleaseOnDone(ctx, fastReleaseFunc), openAISlotAcquireOK
 	}
 
-	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
-	if waitErr != nil {
-		reqLog.Warn("openai.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(waitErr))
-	} else if !canWait {
-		reqLog.Info("openai.account_wait_queue_full",
-			zap.Int64("account_id", account.ID),
-			zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
-		)
-		writeError(http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later")
-		return nil, openAISlotAcquireFailed
-	}
-
-	accountWaitCounted := waitErr == nil && canWait
-	releaseWait := func() {
-		if accountWaitCounted {
-			h.concurrencyHelper.DecrementAccountWaitCount(ctx, account.ID)
-			accountWaitCounted = false
-		}
-	}
-	defer releaseWait()
-
-	accountReleaseFunc, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
-		c,
-		account.ID,
-		selection.WaitPlan.MaxConcurrency,
-		selection.WaitPlan.Timeout,
-		reqStream,
-		streamStarted,
-	)
+	accountReleaseFunc, err := h.concurrencyHelper.acquireAccountSlotWithWaitPlan(c, account.ID, selection.WaitPlan, reqStream, streamStarted)
 	if err != nil {
 		reqLog.Warn("openai.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		status, errType, code, message := concurrencyErrorResponse(err, "account")
@@ -2911,8 +2884,6 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		return nil, openAISlotAcquireFailed
 	}
 
-	// Slot acquired: no longer waiting in queue.
-	releaseWait()
 	// 分组利润控制：WaitPlan 排队成功后终检。排队期间账号倍率
 	// 可能上调，越线则释放槽位交由调用方排除重选，不绑定粘连。
 	latest, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(ctx, account)
@@ -2997,6 +2968,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		meta.GroupName = apiKey.Group.Name
 	}
 	c.Request = c.Request.WithContext(monitoring.WithOpsBaseMeta(c.Request.Context(), meta))
+	wsSession := lifecycle.BeginWebSocket(c.Request.Context())
+	if wsSession == nil {
+		wsObs.MarkRejected()
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	defer wsSession.End()
+	c.Request = c.Request.WithContext(wsSession.Context())
+
 	clientLifecycleCtx := c.Request.Context()
 	ctx := clientLifecycleCtx
 	maxIngressConnections := 0
@@ -3048,6 +3028,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		_ = wsConn.CloseNow()
 	}()
 	wsConn.SetReadLimit(clientReadLimit)
+	wsSession.Attach(wsConn)
 
 	firstMessageTimeout := service.ResolveOpenAIWSClientFirstMessageTimeout(h.cfg)
 	msgType, firstMessage, err := service.ReadOpenAIWSClientMessage(
@@ -4792,7 +4773,9 @@ func closeOpenAIClientWS(conn *coderws.Conn, status coderws.StatusCode, reason s
 
 func (h *OpenAIGatewayHandler) wsForwardContexts(
 	ctx context.Context, c *gin.Context, selection *service.AccountSelectionResult, message []byte,
-	client interface{ Close(coderws.StatusCode, string) error }, pool bool,
+	client interface {
+		Close(coderws.StatusCode, string) error
+	}, pool bool,
 ) (context.Context, context.Context, func()) {
 	connCtx, cleanup, _ := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(ctx, c, selection.Account, message, client)
 	attemptCtx := service.ContextWithSelectionProfitGate(connCtx, selection)

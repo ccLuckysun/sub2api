@@ -374,6 +374,7 @@ func TestProxyLiveSidebandForwardsTextAndBinary(t *testing.T) {
 	dialer := &liveTestDialer{conn: upstream}
 	service := &OpenAIGatewayService{
 		accountRepo:               &liveTestAccountRepo{account: account},
+		concurrencyService:        NewConcurrencyService(&liveTestConcurrencyCache{}),
 		cache:                     store,
 		openaiWSPassthroughDialer: dialer,
 		liveAttestationCipher:     attestationCipher,

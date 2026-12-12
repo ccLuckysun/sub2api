@@ -1,0 +1,5 @@
+FROM alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+WORKDIR /app
+COPY server /app/server
+COPY model_prices_and_context_window.json /app/resources/model-pricing/
+ENTRYPOINT ["/app/server"]

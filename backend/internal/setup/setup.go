@@ -310,6 +310,23 @@ func TestRedisConnection(cfg *RedisConfig) error {
 	return nil
 }
 
+func prepareJWTSecret(cfg *SetupConfig) error {
+	multi, err := config.MultiInstanceEnvironment()
+	if err != nil {
+		return err
+	}
+	if multi {
+		cfg.JWT.Secret = strings.TrimSpace(os.Getenv("JWT_SECRET"))
+	} else if cfg.JWT.Secret == "" {
+		cfg.JWT.Secret, err = generateSecret(32)
+		if err != nil {
+			return fmt.Errorf("failed to generate jwt secret: %w", err)
+		}
+		logger.LegacyPrintf("setup", "%s", "Warning: JWT secret auto-generated. Consider setting a fixed secret for production.")
+	}
+	return nil
+}
+
 // Install performs the installation with the given configuration
 func Install(cfg *SetupConfig) error {
 	// Security check: prevent re-installation if already installed
@@ -317,14 +334,8 @@ func Install(cfg *SetupConfig) error {
 		return fmt.Errorf("system is already installed, re-installation is not allowed")
 	}
 
-	// Generate JWT secret if not provided
-	if cfg.JWT.Secret == "" {
-		secret, err := generateSecret(32)
-		if err != nil {
-			return fmt.Errorf("failed to generate jwt secret: %w", err)
-		}
-		cfg.JWT.Secret = secret
-		logger.LegacyPrintf("setup", "%s", "Warning: JWT secret auto-generated. Consider setting a fixed secret for production.")
+	if err := prepareJWTSecret(cfg); err != nil {
+		return err
 	}
 
 	// Test connections
@@ -659,14 +670,8 @@ func AutoSetupFromEnv() error {
 		MigrationTimeoutSeconds: getEnvIntOrDefault("SETUP_MIGRATION_TIMEOUT_SECONDS", 0),
 	}
 
-	// Generate JWT secret if not provided
-	if cfg.JWT.Secret == "" {
-		secret, err := generateSecret(32)
-		if err != nil {
-			return fmt.Errorf("failed to generate jwt secret: %w", err)
-		}
-		cfg.JWT.Secret = secret
-		logger.LegacyPrintf("setup", "%s", "Warning: JWT secret auto-generated. Consider setting a fixed secret for production.")
+	if err := prepareJWTSecret(cfg); err != nil {
+		return err
 	}
 
 	// Test database connection

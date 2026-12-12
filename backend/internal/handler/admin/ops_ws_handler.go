@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -321,6 +322,14 @@ func (h *OpsHandler) QPSWSHandler(c *gin.Context) {
 		return
 	}
 
+	wsSession := lifecycle.BeginWebSocket(c.Request.Context())
+	if wsSession == nil {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	defer wsSession.End()
+	c.Request = c.Request.WithContext(wsSession.Context())
+
 	// If realtime monitoring is disabled, prefer a successful WS upgrade followed by a clean close
 	// with a deterministic close code. This prevents clients from spinning on 404/1006 reconnect loops.
 	if !h.opsService.IsRealtimeMonitoringEnabled(c.Request.Context()) {
@@ -329,6 +338,7 @@ func (h *OpsHandler) QPSWSHandler(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "ops realtime monitoring is disabled"})
 			return
 		}
+		wsSession.AttachAdmin(conn)
 		closeWS(conn, opsWSCloseRealtimeDisabled, "realtime_disabled")
 		return
 	}
@@ -369,6 +379,7 @@ func (h *OpsHandler) QPSWSHandler(c *gin.Context) {
 		_ = conn.Close()
 	}()
 
+	wsSession.AttachAdmin(conn)
 	handleQPSWebSocket(c.Request.Context(), conn)
 }
 

@@ -1,0 +1,108 @@
+x-lab: &lab
+  networks: [lab]
+  restart: "no"
+  pull_policy: never
+  labels:
+    sub2lab.run: ${RUN_ID:?}
+  logging:
+    driver: local
+    options: {max-size: "5m", max-file: "2"}
+x-app: &app
+  <<: *lab
+  image: sub2lab:${RUN_ID:?}
+  stop_grace_period: 45s
+x-env: &env
+  SERVER_HOST: 0.0.0.0
+  SERVER_PORT: "8080"
+  SERVER_MODE: release
+  SERVER_DRAIN_TIMEOUT: 30s
+  SERVER_PRE_DRAIN_DELAY: 2500ms
+  SERVER_READY_TIMEOUT: 750ms
+  GATEWAY_OPENAI_WS_MAX_INGRESS_CONNECTIONS_PER_API_KEY: "1"
+  TZ: UTC
+  RUN_MODE: standard
+  DATABASE_USER: lab
+  DATABASE_DBNAME: lab
+  DATABASE_PORT: "5432"
+  DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?}
+  DATABASE_SSLMODE: disable
+  DATABASE_MAX_OPEN_CONNS: "20"
+  DATABASE_MAX_IDLE_CONNS: "5"
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+  REDIS_POOL_SIZE: "32"
+  REDIS_MIN_IDLE_CONNS: "2"
+  JWT_SECRET: ${JWT_SECRET:?}
+  TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:?}
+  PRICING_REMOTE_URL: http://mock:9000/pricing
+  PRICING_HASH_URL: http://mock:9000/pricing.sha256
+  SECURITY_URL_ALLOWLIST_ENABLED: "false"
+  SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP: "true"
+  SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS: "true"
+  GATEWAY_CONCURRENCY_SLOT_TTL_MINUTES: "1"
+  GATEWAY_SCHEDULING_SLOT_CLEANUP_INTERVAL: 2s
+  MULTI_INSTANCE_ENABLED: "true"
+services:
+  pg:
+    <<: *lab
+    image: postgres@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+    environment:
+      POSTGRES_USER: lab
+      POSTGRES_DB: lab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes: [pg:/var/lib/postgresql]
+  redis:
+    <<: *lab
+    image: redis@sha256:21090af93f8324db2f0f0f4f38a7c60369d47d917e000c3423d89d2ae2883537
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+    command: [sh, -ec, 'exec redis-server --requirepass "$$REDIS_PASSWORD"']
+    volumes: [redis:/data]
+  mock:
+    <<: *lab
+    image: &python python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+    command: [python, -B, /mock.py]
+    volumes: [./mock.py:/mock.py:ro]
+  fault:
+    <<: *lab
+    image: *python
+    command: [python, -B, /fault.py]
+    volumes: [./fault.py:/fault.py:ro]
+  a:
+    <<: *app
+    environment:
+      <<: *env
+      INSTANCE_ID: a
+      AUTO_SETUP: "true"
+      ADMIN_EMAIL: admin@lab.invalid
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?}
+      DATABASE_HOST: fault
+      REDIS_HOST: fault
+    volumes: [a_data:/app/data]
+  b:
+    <<: *app
+    environment:
+      <<: *env
+      INSTANCE_ID: b
+      SKIP_SETUP: "true"
+      DATABASE_HOST: pg
+      REDIS_HOST: redis
+    volumes: [b_data:/app/data]
+  caddy:
+    <<: *lab
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    environment:
+      PROBE: ${PROBE:?}
+    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, caddy_data:/data, caddy_config:/config]
+networks:
+  lab:
+    internal: true
+    labels: &owner {sub2lab.run: "${RUN_ID:?}"}
+volumes:
+  pg: {labels: *owner}
+  redis: {labels: *owner}
+  a_data: {labels: *owner}
+  b_data: {labels: *owner}
+  caddy_data: {labels: *owner}
+  caddy_config: {labels: *owner}

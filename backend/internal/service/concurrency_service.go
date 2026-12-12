@@ -51,7 +51,7 @@ type ConcurrencyCache interface {
 	CleanupExpiredAccountSlots(ctx context.Context, accountID int64) error
 	CleanupExpiredAccountSlotKeys(ctx context.Context) error
 
-	// 启动时清理旧进程遗留槽位与等待计数
+	// 启动时仅回收过期成员，不以进程前缀判断归属
 	CleanupStaleProcessSlots(ctx context.Context, activeRequestPrefix string) error
 }
 
@@ -348,30 +348,19 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 		}, nil
 	}
 
-	// Generate unique request ID for this slot
 	requestID := generateRequestID()
-
+	start := time.Now()
 	acquired, err := s.cache.AcquireAccountSlot(ctx, accountID, maxConcurrency, requestID)
 	if err != nil {
 		return nil, err
 	}
-
-	if acquired {
-		return &AcquireResult{
-			Acquired: true,
-			ReleaseFunc: func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
-					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
-				}
-			},
-		}, nil
+	if !acquired {
+		return &AcquireResult{}, nil
 	}
-
 	return &AcquireResult{
-		Acquired:    false,
-		ReleaseFunc: nil,
+		Acquired: true,
+		ReleaseFunc: trackLiveReservation(ctx, "account", accountID, requestID,
+			s.slotRelease(ctx, start, "account", accountID, requestID, s.cache.ReleaseAccountSlot)),
 	}, nil
 }
 
@@ -387,30 +376,19 @@ func (s *ConcurrencyService) AcquireUserSlot(ctx context.Context, userID int64, 
 		}, nil
 	}
 
-	// Generate unique request ID for this slot
 	requestID := generateRequestID()
-
+	start := time.Now()
 	acquired, err := s.cache.AcquireUserSlot(ctx, userID, maxConcurrency, requestID)
 	if err != nil {
 		return nil, err
 	}
-
-	if acquired {
-		return &AcquireResult{
-			Acquired: true,
-			ReleaseFunc: func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := s.cache.ReleaseUserSlot(bgCtx, userID, requestID); err != nil {
-					logger.LegacyPrintf("service.concurrency", "Warning: failed to release user slot for %d (req=%s): %v", userID, requestID, err)
-				}
-			},
-		}, nil
+	if !acquired {
+		return &AcquireResult{}, nil
 	}
-
 	return &AcquireResult{
-		Acquired:    false,
-		ReleaseFunc: nil,
+		Acquired: true,
+		ReleaseFunc: trackLiveReservation(ctx, "user", userID, requestID,
+			s.slotRelease(ctx, start, "user", userID, requestID, s.cache.ReleaseUserSlot)),
 	}, nil
 }
 
@@ -432,6 +410,7 @@ func (s *ConcurrencyService) TrackAPIKeySlot(ctx context.Context, apiKeyID int64
 		baseCtx = context.WithoutCancel(ctx)
 	}
 	trackCtx, cancel := context.WithTimeout(baseCtx, apiKeySlotTrackTimeout)
+	start := time.Now()
 	err := cache.TrackAPIKeySlot(trackCtx, apiKeyID, requestID)
 	cancel()
 	if err != nil {
@@ -439,13 +418,7 @@ func (s *ConcurrencyService) TrackAPIKeySlot(ctx context.Context, apiKeyID int64
 		return func() {}
 	}
 
-	return func() {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := cache.ReleaseAPIKeySlot(bgCtx, apiKeyID, requestID); err != nil {
-			logger.LegacyPrintf("service.concurrency", "Warning: failed to release api key slot for %d (req=%s): %v", apiKeyID, requestID, err)
-		}
-	}
+	return s.slotRelease(ctx, start, "api_key", apiKeyID, requestID, cache.ReleaseAPIKeySlot)
 }
 
 // GetAPIKeyConcurrencyBatch gets real-time active request counts for API keys.

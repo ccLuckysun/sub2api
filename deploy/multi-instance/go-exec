@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Integration runner. Ent schema loading needs the offline Mac Go compiler."""
+import os
+from pathlib import Path
+import re
+import sys
+import subprocess
+
+sys.dont_write_bytecode=True
+from guard import ROOT, SAFE, require, cmd
+
+rid=os.environ['SUB2LAB_RUN']
+cid=os.environ['SUB2LAB_TARGET']
+require(re.fullmatch('r[a-f0-9]{20}',rid) and re.fullmatch('[a-f0-9]{64}',cid),'invalid target')
+docker=['docker','--context','desktop-linux']
+fmt='{{index .Config.Labels "sub2lab.run"}} {{index .Config.Labels "com.docker.compose.service"}} {{range $k,$_ := .NetworkSettings.Networks}}{{$k}}{{end}}'
+actual=cmd(*docker,'inspect','--format',fmt,cid)
+require(actual==f'{rid} b sub2lab-{rid}_lab','unverified regression runtime')
+root='/tmp/sub2reg'
+here=Path.cwd().resolve().relative_to(ROOT)
+require(here.parts[0]=='backend','outside backend')
+binary=Path(sys.argv[1])
+require(binary.is_file() and binary.name.endswith('.test'),'unexpected test runner')
+if str(here)=='backend/ent/schema':
+    # entc invokes go list and go run inside the test. Rebuild just this
+    # package for Darwin with identical tags and execute under the unit policy.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=SAFE['TMPDIR']) as temp:
+        native=temp+'/schema.test'
+        policy=['/usr/bin/sandbox-exec','-f',str(ROOT/'deploy/multi-instance/unit.sb')]
+        local=dict(SAFE,GOMAXPROCS='3',GOPROXY='off',HOME=temp,
+                   GOPATH=cmd('go','env','GOPATH'),GOCACHE=cmd('go','env','GOCACHE'))
+        subprocess.run([*policy,'go','test','-c','-tags=integration','-mod=readonly',
+                        '-o',native,'.'],env=local,check=True,timeout=180)
+        sys.exit(subprocess.run([*policy,native,*sys.argv[2:]],env=local).returncode)
+remote=root+'/'+binary.name
+cmd(*docker,'cp',str(binary),cid+':'+remote)
+# Only three integration packages need access to private data services.
+env='PATH="$PATH" HOME=/tmp TMPDIR=/tmp GOMAXPROCS=3 TZ=UTC ZONEINFO=/tmp/sub2reg/zoneinfo.zip'
+if os.environ['SUB2LAB_MODE']=='integration' and str(here) in (
+        'backend/internal/repository','backend/internal/middleware','backend/internal/server/routes'):
+    env+=' SUB2LAB_RUN='+rid+' REDIS_HOST=redis REDIS_PASSWORD="$REDIS_PASSWORD"'
+    if here.name=='repository':
+        env+=' DATABASE_HOST=pg DATABASE_PASSWORD="$DATABASE_PASSWORD"'
+try:
+    p=subprocess.run([*docker,'exec','-w',root+'/'+str(here),cid,'sh','-ec',
+                      'exec env -i '+env+' "$@"','regression',remote,*sys.argv[2:]],env=SAFE)
+finally:
+    cmd(*docker,'exec',cid,'rm','-f',remote)
+sys.exit(p.returncode)

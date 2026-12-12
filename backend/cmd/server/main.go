@@ -66,6 +66,12 @@ func main() {
 		return
 	}
 
+	// Check deployment secrets before either the installer or database bootstrap
+	// can silently supply a different value.
+	if _, err := config.MultiInstanceEnvironment(); err != nil {
+		log.Fatal(err)
+	}
+
 	// CLI setup mode
 	if *setupMode {
 		if err := setup.RunCLI(); err != nil {
@@ -152,7 +158,6 @@ func runMainServer() {
 	if err != nil {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
-	defer app.Cleanup()
 	if app.PluginManager != nil {
 		if err := app.PluginManager.Start(context.Background()); err != nil {
 			log.Printf("Plugin manager started in degraded state: %v", err)
@@ -167,6 +172,10 @@ func runMainServer() {
 			log.Printf("Prompt Audit started in degraded state: %v", err)
 		}
 	}
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
 
 	// 启动服务器
 	go func() {
@@ -184,19 +193,56 @@ func runMainServer() {
 		}
 	}
 
-	// 等待中断信号
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	app.Lifecycle.MarkInitialized()
 	<-quit
-
-	log.Println("Shutting down server...")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := app.Server.Shutdown(ctx); err != nil {
-		log.Printf("Server forced to shutdown: %v", err)
-	}
-
+	drainApplication(app, cfg.Server)
 	log.Println("Server exited")
+}
+
+// drainApplication applies one deadline to pre-drain, HTTP, hijacked sockets,
+// async billing and teardown. Some legacy Stop methods have no context. Never
+// let one block the main goroutine past the process budget.
+func drainApplication(app *Application, cfg config.ServerConfig) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
+	defer cancel()
+	app.Lifecycle.Withdraw()
+	log.Print("drain_started")
+	finished := make(chan struct{})
+	go func() {
+		delay := time.NewTimer(cfg.PreDrainDelay)
+		defer delay.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-delay.C:
+		}
+		app.Lifecycle.StopAdmission()
+		wsDone := make(chan error, 1)
+		go func() { wsDone <- app.Lifecycle.WebSockets.Drain(ctx) }()
+		httpErr := app.Server.Shutdown(ctx)
+		wsErr := <-wsDone
+		if ctx.Err() != nil {
+			return
+		}
+		if httpErr != nil || wsErr != nil {
+			log.Print("drain_transport_error")
+		}
+		app.Cleanup(ctx)
+		close(finished)
+	}()
+
+	select {
+	case <-finished:
+		if ctx.Err() == nil {
+			log.Print("drain_completed")
+			return true
+		}
+	case <-ctx.Done():
+	}
+	app.Lifecycle.StopAdmission()
+	log.Print("drain_budget_exhausted")
+	// Close active HTTP streams. Returning from main is the final bound for
+	// non-cooperative handlers, WebSockets and legacy cleanup workers.
+	go func() { _ = app.Server.Close() }()
+	return false
 }

@@ -1,0 +1,22 @@
+{
+	auto_https off
+	admin off
+	# Access logs are intentionally disabled. Only the response header is audited.
+	log {
+		output discard
+	}
+}
+
+:8080 {
+	reverse_proxy a:8080 b:8080 {
+		lb_policy round_robin
+		lb_retries 0
+		health_uri {$PROBE}
+		health_interval 1s
+		health_timeout 1s
+		health_status 200
+		health_fails 2
+		health_passes 2
+		header_down X-Lab-Instance {http.reverse_proxy.upstream.host}
+	}
+}

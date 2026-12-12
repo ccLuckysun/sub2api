@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/websearch"
@@ -24,9 +26,17 @@ import (
 
 // ProviderSet 提供服务器层的依赖
 var ProviderSet = wire.NewSet(
+	ProvideLifecycle,
 	ProvideRouter,
 	ProvideHTTPServer,
 )
+
+// ProvideLifecycle shares one state between gateway requests and signal handling.
+func ProvideLifecycle(cfg *config.Config, db *sql.DB, rdb *redis.Client) *lifecycle.State {
+	return lifecycle.New(cfg.Server.ReadyTimeout, db.PingContext, func(ctx context.Context) error {
+		return rdb.Ping(ctx).Err()
+	})
+}
 
 // ProvideRouter 提供路由器
 func ProvideRouter(
@@ -46,6 +56,7 @@ func ProvideRouter(
 	redisClient *redis.Client,
 	metricsMiddleware middleware2.MetricsMiddleware,
 	opsRuntime *monitoring.OpsRuntime,
+	state *lifecycle.State,
 ) *gin.Engine {
 	if cfg.Server.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)
@@ -53,6 +64,7 @@ func ProvideRouter(
 
 	r := gin.New()
 	installObservability(r, cfg, metricsMiddleware, opsRuntime)
+	r.Use(lifecycleMiddleware(state))
 	configureTrustedProxies(r, cfg.Server)
 
 	// Wire up websearch Manager builder so it initializes on startup and rebuilds on config save.

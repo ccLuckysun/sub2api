@@ -52,3 +52,26 @@ func TestUpstreamDrainReleaseDoesNotCancelCaller(t *testing.T) {
 	require.NoError(t, client.Err())
 	cancelClient()
 }
+
+func TestUpstreamDrainLeaseLossAfterClientDisconnect(t *testing.T) {
+	client, disconnect := context.WithCancel(context.Background())
+	ctx, finish := WithConcurrencyScope(client)
+	defer finish()
+	parent := DetachUpstreamContext(DetachUpstreamContext(ctx))
+	upstream, release := NewUpstreamAttemptContext(parent, time.Hour)
+	defer release()
+	disconnect()
+	require.NoError(t, upstream.Err())
+	require.NoError(t, ConcurrencyReleaseContext(ctx).Err())
+	ConcurrencyLeaseLoss(ctx)()
+	select {
+	case <-upstream.Done():
+	case <-time.After(time.Second):
+		t.Fatal("lease loss must interrupt an already detached billing read")
+	}
+	retry, releaseRetry := NewUpstreamAttemptContext(parent, time.Hour)
+	defer releaseRetry()
+	require.ErrorIs(t, retry.Err(), context.Canceled)
+	finish()
+	require.ErrorIs(t, ConcurrencyReleaseContext(ctx).Err(), context.Canceled)
+}

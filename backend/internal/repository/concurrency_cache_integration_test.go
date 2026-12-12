@@ -436,8 +436,6 @@ func (s *ConcurrencyCacheSuite) TestAccountWaitQueue_IncrementAndDecrement() {
 }
 
 func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots() {
-	// 预置迁移 marker，隔离一次性清扫，只验证索引驱动的清理路径。
-	require.NoError(s.T(), s.rdb.Set(s.ctx, legacyWaitSweepMarkerKey, "1", 0).Err())
 	accountID := int64(901)
 	userID := int64(902)
 	apiKeyID := int64(903)
@@ -483,22 +481,19 @@ func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots() {
 
 	accountMembers, err := s.rdb.ZRange(s.ctx, accountKey, 0, -1).Result()
 	require.NoError(s.T(), err)
-	require.Equal(s.T(), []string{"keep-1"}, accountMembers)
+	require.Equal(s.T(), []string{"keep-1", "oldproc-1"}, accountMembers)
 
 	userMembers, err := s.rdb.ZRange(s.ctx, userKey, 0, -1).Result()
 	require.NoError(s.T(), err)
-	require.Equal(s.T(), []string{"keep-2"}, userMembers)
+	require.Equal(s.T(), []string{"keep-2", "oldproc-2"}, userMembers)
 
 	// API Key 槽位（stats-only）不在启动清理范围内，靠分数裁剪与 key TTL 自愈。
 	apiKeyMembers, err := s.rdb.ZRange(s.ctx, apiKeyKey, 0, -1).Result()
 	require.NoError(s.T(), err)
 	require.ElementsMatch(s.T(), []string{"keep-3", "oldproc-3"}, apiKeyMembers)
 
-	_, err = s.rdb.Get(s.ctx, userWaitKey).Result()
-	require.True(s.T(), errors.Is(err, redis.Nil))
-
-	_, err = s.rdb.Get(s.ctx, accountWaitKey).Result()
-	require.True(s.T(), errors.Is(err, redis.Nil))
+	require.Equal(s.T(), "3", s.rdb.Get(s.ctx, userWaitKey).Val())
+	require.Equal(s.T(), "2", s.rdb.Get(s.ctx, accountWaitKey).Val())
 
 	unindexedMembers, err := s.rdb.ZRange(s.ctx, unindexedAccountKey, 0, -1).Result()
 	require.NoError(s.T(), err)
@@ -522,7 +517,6 @@ func (s *ConcurrencyCacheSuite) TestGetUserConcurrency_Missing() {
 }
 
 func (s *ConcurrencyCacheSuite) TestGetAccountsLoadBatch() {
-	s.T().Skip("TODO: Fix this test - CurrentConcurrency returns 0 instead of expected value in CI")
 	// Setup: Create accounts with different load states
 	account1 := int64(100)
 	account2 := int64(101)
@@ -737,143 +731,47 @@ func (s *ConcurrencyCacheSuite) TestCleanupExpiredAccountSlotKeys_ReapsUserIndex
 	require.ErrorIs(s.T(), err, redis.Nil, "invalid member should be reaped")
 }
 
-func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots_LegacyWaitSweepRunsOnce() {
-	unindexedAccountWaitKey := fmt.Sprintf("%s%d", accountWaitKeyPrefix, 2901)
-	unindexedUserWaitKey := fmt.Sprintf("%s%d", waitQueueKeyPrefix, 2902)
-	require.NoError(s.T(), s.rdb.Set(s.ctx, unindexedAccountWaitKey, 5, time.Minute).Err())
-	require.NoError(s.T(), s.rdb.Set(s.ctx, unindexedUserWaitKey, 3, time.Minute).Err())
-
-	// 首次运行：marker 不存在，一次性清扫删除所有遗留等待计数（含未入索引的）。
-	require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(s.ctx, "keep-"))
-
-	_, err := s.rdb.Get(s.ctx, unindexedAccountWaitKey).Result()
-	require.ErrorIs(s.T(), err, redis.Nil, "legacy account wait key should be swept on first startup")
-	_, err = s.rdb.Get(s.ctx, unindexedUserWaitKey).Result()
-	require.ErrorIs(s.T(), err, redis.Nil, "legacy user wait key should be swept on first startup")
-
-	exists, err := s.rdb.Exists(s.ctx, legacyWaitSweepMarkerKey).Result()
-	require.NoError(s.T(), err)
-	require.EqualValues(s.T(), 1, exists, "sweep marker should be set after first run")
-
-	// 再次运行：marker 已存在，未入索引的等待计数不再被触碰。
-	require.NoError(s.T(), s.rdb.Set(s.ctx, unindexedAccountWaitKey, 5, time.Minute).Err())
-	require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(s.ctx, "keep-"))
-	val, err := s.rdb.Get(s.ctx, unindexedAccountWaitKey).Int()
-	require.NoError(s.T(), err, "sweep must not run twice")
-	require.Equal(s.T(), 5, val)
+func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots_PreservesOtherOwnersAndLegacyWaiters() {
+	for _, spec := range []slotIndexSpec{userSlotIndex, accountSlotIndex} {
+		id := int64(2901)
+		ctx := s.ctx
+		require.NoError(s.T(), s.rdb.Set(ctx, spec.waitKey(id), 2, time.Minute).Err())
+		require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(ctx, "new-"))
+		require.Equal(s.T(), "2", s.rdb.Get(ctx, spec.waitKey(id)).Val(), "unindexed legacy data")
+		ok, err := s.rawCache.lease(ctx, spec.kind, id, "acquire", "other-owner", 1)
+		require.NoError(s.T(), err)
+		require.True(s.T(), ok)
+		ok, err = s.rawCache.AcquireWait(ctx, spec.kind, id, 3, "other-waiter")
+		require.NoError(s.T(), err)
+		require.True(s.T(), ok)
+		ok, err = s.rawCache.AcquireWait(ctx, spec.kind, id, 3, "new-waiter")
+		require.NoError(s.T(), err)
+		require.False(s.T(), ok)
+		require.NoError(s.T(), s.rdb.ZAdd(ctx, spec.indexKey, redis.Z{Member: id, Score: 1}).Err())
+		require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(ctx, "new-"))
+		require.Equal(s.T(), []string{"other-owner"}, s.rdb.ZRange(ctx, spec.slotKey(id), 0, -1).Val())
+		require.Equal(s.T(), []string{"other-waiter"}, s.rdb.ZRange(ctx, spec.waitLeaseKey(id), 0, -1).Val())
+		require.Equal(s.T(), "2", s.rdb.Get(ctx, spec.waitKey(id)).Val())
+		require.Positive(s.T(), s.rdb.TTL(ctx, spec.waitKey(id)).Val())
+		require.LessOrEqual(s.T(), s.rdb.TTL(ctx, spec.waitKey(id)).Val(), time.Minute)
+	}
 }
 
 func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots_ProcessesExpiredIndexMembers() {
-	// score 已过期的索引成员往往正是崩溃进程留下的残留，启动清理必须覆盖它们。
-	require.NoError(s.T(), s.rdb.Set(s.ctx, legacyWaitSweepMarkerKey, "1", 0).Err())
-	accountID := int64(3901)
-	userID := int64(3902)
-	accountKey := fmt.Sprintf("%s%d", accountSlotKeyPrefix, accountID)
-	userKey := fmt.Sprintf("%s%d", userSlotKeyPrefix, userID)
-	accountWaitKey := fmt.Sprintf("%s%d", accountWaitKeyPrefix, accountID)
-
 	now, err := s.rawCache.redisUnixSeconds(s.ctx)
 	require.NoError(s.T(), err)
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, accountKey,
-		redis.Z{Score: float64(now), Member: "oldproc-1"},
-	).Err())
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, userKey,
-		redis.Z{Score: float64(now), Member: "oldproc-2"},
-	).Err())
-	require.NoError(s.T(), s.rdb.Set(s.ctx, accountWaitKey, 4, time.Minute).Err())
-	// 索引 score 设为过去时刻，模拟长时间停机后索引已“过期”。
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, accountActiveIndexKey, redis.Z{
-		Score:  float64(now - 100),
-		Member: strconv.FormatInt(accountID, 10),
-	}).Err())
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, userActiveIndexKey, redis.Z{
-		Score:  float64(now - 100),
-		Member: strconv.FormatInt(userID, 10),
-	}).Err())
-
-	require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(s.ctx, "keep-"))
-
-	exists, err := s.rdb.Exists(s.ctx, accountKey).Result()
-	require.NoError(s.T(), err)
-	require.EqualValues(s.T(), 0, exists, "stale slot key of expired index member should be purged")
-
-	exists, err = s.rdb.Exists(s.ctx, userKey).Result()
-	require.NoError(s.T(), err)
-	require.EqualValues(s.T(), 0, exists)
-
-	_, err = s.rdb.Get(s.ctx, accountWaitKey).Result()
-	require.ErrorIs(s.T(), err, redis.Nil, "wait counter of expired index member should be deleted")
-
-	_, err = s.rdb.ZScore(s.ctx, accountActiveIndexKey, strconv.FormatInt(accountID, 10)).Result()
-	require.ErrorIs(s.T(), err, redis.Nil, "emptied member should be removed from index")
-	_, err = s.rdb.ZScore(s.ctx, userActiveIndexKey, strconv.FormatInt(userID, 10)).Result()
-	require.ErrorIs(s.T(), err, redis.Nil)
-}
-
-func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots_RemovesOldPrefixesAndWaitCounters() {
-	// 预置迁移 marker，确保等待计数删除来自索引驱动路径而非一次性清扫。
-	require.NoError(s.T(), s.rdb.Set(s.ctx, legacyWaitSweepMarkerKey, "1", 0).Err())
-	accountID := int64(901)
-	userID := int64(902)
-	accountSlotKey := fmt.Sprintf("%s%d", accountSlotKeyPrefix, accountID)
-	userSlotKey := fmt.Sprintf("%s%d", userSlotKeyPrefix, userID)
-	userWaitKey := fmt.Sprintf("%s%d", waitQueueKeyPrefix, userID)
-	accountWaitKey := fmt.Sprintf("%s%d", accountWaitKeyPrefix, accountID)
-
-	now, err := s.rawCache.redisUnixSeconds(s.ctx)
-	require.NoError(s.T(), err)
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, accountSlotKey,
-		redis.Z{Score: float64(now), Member: "oldproc-1"},
-		redis.Z{Score: float64(now), Member: "activeproc-1"},
-	).Err())
-	require.NoError(s.T(), s.rdb.Expire(s.ctx, accountSlotKey, testSlotTTL).Err())
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, userSlotKey,
-		redis.Z{Score: float64(now), Member: "oldproc-2"},
-		redis.Z{Score: float64(now), Member: "activeproc-2"},
-	).Err())
-	require.NoError(s.T(), s.rdb.Expire(s.ctx, userSlotKey, testSlotTTL).Err())
-	require.NoError(s.T(), s.rdb.Set(s.ctx, userWaitKey, 3, testSlotTTL).Err())
-	require.NoError(s.T(), s.rdb.Set(s.ctx, accountWaitKey, 2, testSlotTTL).Err())
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, accountActiveIndexKey, redis.Z{
-		Score:  float64(now + 60),
-		Member: strconv.FormatInt(accountID, 10),
-	}).Err())
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, userActiveIndexKey, redis.Z{
-		Score:  float64(now + 60),
-		Member: strconv.FormatInt(userID, 10),
-	}).Err())
-
-	require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(s.ctx, "activeproc-"))
-
-	accountMembers, err := s.rdb.ZRange(s.ctx, accountSlotKey, 0, -1).Result()
-	require.NoError(s.T(), err)
-	require.Equal(s.T(), []string{"activeproc-1"}, accountMembers)
-
-	userMembers, err := s.rdb.ZRange(s.ctx, userSlotKey, 0, -1).Result()
-	require.NoError(s.T(), err)
-	require.Equal(s.T(), []string{"activeproc-2"}, userMembers)
-
-	_, err = s.rdb.Get(s.ctx, userWaitKey).Result()
-	require.ErrorIs(s.T(), err, redis.Nil)
-	_, err = s.rdb.Get(s.ctx, accountWaitKey).Result()
-	require.ErrorIs(s.T(), err, redis.Nil)
-}
-
-func (s *ConcurrencyCacheSuite) TestCleanupStaleProcessSlots_DeletesEmptySlotKeys() {
-	accountID := int64(903)
-	accountSlotKey := fmt.Sprintf("%s%d", accountSlotKeyPrefix, accountID)
-	now, err := s.rawCache.redisUnixSeconds(s.ctx)
-	require.NoError(s.T(), err)
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, accountSlotKey, redis.Z{Score: float64(now), Member: "oldproc-1"}).Err())
-	require.NoError(s.T(), s.rdb.Expire(s.ctx, accountSlotKey, testSlotTTL).Err())
-	require.NoError(s.T(), s.rdb.ZAdd(s.ctx, accountActiveIndexKey, redis.Z{
-		Score:  float64(now + 60),
-		Member: strconv.FormatInt(accountID, 10),
-	}).Err())
-
-	require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(s.ctx, "activeproc-"))
-
-	exists, err := s.rdb.Exists(s.ctx, accountSlotKey).Result()
-	require.NoError(s.T(), err)
-	require.EqualValues(s.T(), 0, exists)
+	for _, spec := range []slotIndexSpec{accountSlotIndex, userSlotIndex} {
+		id := int64(3901)
+		for _, key := range []string{spec.slotKey(id), spec.waitLeaseKey(id)} {
+			require.NoError(s.T(), s.rdb.ZAdd(s.ctx, key, redis.Z{
+				Score: float64(now - int64(testSlotTTL.Seconds()) - 1), Member: "expired",
+			}).Err())
+		}
+		require.NoError(s.T(), s.rdb.ZAdd(s.ctx, spec.indexKey, redis.Z{Score: float64(now - 1), Member: id}).Err())
+		require.NoError(s.T(), s.cache.CleanupStaleProcessSlots(s.ctx, "other-"))
+		exists, err := s.rdb.Exists(s.ctx, spec.slotKey(id), spec.waitLeaseKey(id)).Result()
+		require.NoError(s.T(), err)
+		require.Zero(s.T(), exists)
+		require.ErrorIs(s.T(), s.rdb.ZScore(s.ctx, spec.indexKey, strconv.FormatInt(id, 10)).Err(), redis.Nil)
+	}
 }

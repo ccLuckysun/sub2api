@@ -568,7 +568,7 @@ func grokCatalogMemoryCurrentJSON(account *Account) (json.RawMessage, error) {
 }
 
 func normalizeGrokCatalogMemoryJSON(raw json.RawMessage) (json.RawMessage, error) {
-	if len(bytesTrimSpace(raw)) == 0 {
+	if len(trimGrokCatalogTestSpace(raw)) == 0 {
 		return json.RawMessage("null"), nil
 	}
 	if !json.Valid(raw) {
@@ -628,7 +628,7 @@ func cloneGrokCatalogMemoryValue(value any) any {
 	return cloned
 }
 
-func bytesTrimSpace(raw []byte) []byte {
+func trimGrokCatalogTestSpace(raw []byte) []byte {
 	start, end := 0, len(raw)
 	for start < end && isASCIISpace(raw[start]) {
 		start++

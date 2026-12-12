@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
@@ -33,7 +34,8 @@ type Application struct {
 	MetricsServer *monitoring.Server
 	PromptAudit   *securityaudit.PromptService
 	PluginManager *service.PluginManager
-	Cleanup       func()
+	Lifecycle     *lifecycle.State
+	Cleanup       applicationCleanup
 }
 
 func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
@@ -68,10 +70,9 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 
 		// Cleanup function provider
 		provideCleanup,
-		provideOpsCleanup,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "MetricsServer", "PromptAudit", "PluginManager", "Cleanup"),
+		wire.Struct(new(Application), "Server", "MetricsServer", "PromptAudit", "PluginManager", "Lifecycle", "Cleanup"),
 	)
 	return nil, nil
 }
@@ -190,10 +191,17 @@ func provideCleanup(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
+	opsRuntime *monitoring.OpsRuntime,
+	opsWriter *service.OpsSampleWriter,
 ) applicationCleanup {
-	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	return func(ctx context.Context) {
+		// HTTP and WS handlers have finished submitting usage. Flush producers
+		// before closing the billing lanes and their database/cache dependencies.
+		usageRecordWorkerPool.Stop()
+		usageBillingLanes.Stop()
+		log.Print("usage_drain_completed")
+		opsRuntime.Stop()
+		opsWriter.Stop()
 
 		type cleanupStep struct {
 			name string
@@ -388,16 +396,6 @@ func provideCleanup(
 				billingCache.Stop()
 				return nil
 			}},
-			{"UsageRecordWorkerPool", func() error {
-				if usageRecordWorkerPool != nil {
-					usageRecordWorkerPool.Stop()
-				}
-				return nil
-			}},
-			{"UsageBillingLaneCombiner", func() error {
-				usageBillingLanes.Stop()
-				return nil
-			}},
 			{"OAuthService", func() error {
 				oauth.Stop()
 				return nil
@@ -527,24 +525,10 @@ func provideCleanup(
 
 		runParallel(parallelSteps)
 		runSequential(infraSteps)
-
-		// Check if context timed out
-		select {
-		case <-ctx.Done():
-			log.Printf("[Cleanup] Warning: cleanup timed out after 10 seconds")
-		default:
-			log.Printf("[Cleanup] All cleanup steps completed")
-		}
 	}
 }
 
-// applicationCleanup keeps the existing business cleanup constructor separate
-// from the V2 lifecycle wrapper in the Wire graph.
-type applicationCleanup func()
-
-func provideOpsCleanup(cleanup applicationCleanup, runtime *monitoring.OpsRuntime, writer *service.OpsSampleWriter) func() {
-	return func() { runtime.Stop(); writer.Stop(); cleanup() }
-}
+type applicationCleanup func(context.Context)
 
 // provideAppStateProbe constructs a lightweight, best-effort probe for
 // low-cardinality DB, Redis, and account capacity Prometheus gauges.

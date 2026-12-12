@@ -77,11 +77,25 @@ func (r *scheduledTestPlanRepository) Delete(ctx context.Context, id int64) erro
 	return err
 }
 
-func (r *scheduledTestPlanRepository) UpdateAfterRun(ctx context.Context, id int64, lastRunAt time.Time, nextRunAt time.Time) error {
-	_, err := r.db.ExecContext(ctx, `
-		UPDATE scheduled_test_plans SET last_run_at = $2, next_run_at = $3, updated_at = NOW() WHERE id = $1
-	`, id, lastRunAt, nextRunAt)
-	return err
+// ClaimDue advances one specific occurrence before any external request. The
+// UPDATE's implicit transaction releases its row lock on commit or rollback.
+// A commit followed by a crash can skip this occurrence. Retrying it would risk
+// duplicating an external effect for which there is no idempotency contract.
+func (r *scheduledTestPlanRepository) ClaimDue(ctx context.Context, plan *service.ScheduledTestPlan, nextRunAt time.Time) (bool, error) {
+	if plan == nil || plan.NextRunAt == nil || !nextRunAt.After(*plan.NextRunAt) {
+		return false, nil
+	}
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE /*scheduled_test_claim*/ scheduled_test_plans
+		SET last_run_at = statement_timestamp(), next_run_at = $4, updated_at = statement_timestamp()
+		WHERE id = $1 AND enabled AND next_run_at = $2 AND updated_at = $3
+			AND next_run_at <= statement_timestamp() AND $4 > statement_timestamp()
+	`, plan.ID, *plan.NextRunAt, plan.UpdatedAt, nextRunAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 // --- Result Repository ---

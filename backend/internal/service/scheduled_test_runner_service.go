@@ -10,7 +10,10 @@ import (
 	"github.com/robfig/cron/v3"
 )
 
-const scheduledTestDefaultMaxWorkers = 10
+const (
+	scheduledTestDefaultMaxWorkers = 10
+	scheduledTestClaimTimeout      = 5 * time.Second
+)
 
 // ScheduledTestRunnerService periodically scans due test plans and executes them.
 type ScheduledTestRunnerService struct {
@@ -21,6 +24,7 @@ type ScheduledTestRunnerService struct {
 	cfg            *config.Config
 
 	cron      *cron.Cron
+	cancel    context.CancelFunc
 	startOnce sync.Once
 	stopOnce  sync.Once
 }
@@ -56,11 +60,14 @@ func (s *ScheduledTestRunnerService) Start() {
 		}
 
 		c := cron.New(cron.WithParser(scheduledTestCronParser), cron.WithLocation(loc))
-		_, err := c.AddFunc("* * * * *", func() { s.runScheduled() })
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := c.AddFunc("* * * * *", func() { s.runScheduled(ctx) })
 		if err != nil {
+			cancel()
 			logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] not started (invalid schedule): %v", err)
 			return
 		}
+		s.cancel = cancel
 		s.cron = c
 		s.cron.Start()
 		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] started (tick=every minute)")
@@ -75,6 +82,7 @@ func (s *ScheduledTestRunnerService) Stop() {
 	s.stopOnce.Do(func() {
 		if s.cron != nil {
 			ctx := s.cron.Stop()
+			s.cancel()
 			select {
 			case <-ctx.Done():
 			case <-time.After(3 * time.Second):
@@ -84,11 +92,14 @@ func (s *ScheduledTestRunnerService) Stop() {
 	})
 }
 
-func (s *ScheduledTestRunnerService) runScheduled() {
+func (s *ScheduledTestRunnerService) runScheduled(parent context.Context) {
 	// Delay 10s so execution lands at ~:10 of each minute instead of :00.
-	time.Sleep(10 * time.Second)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	select {
+	case <-parent.Done():
+		return
+	case <-time.After(10 * time.Second):
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 
 	now := time.Now()
@@ -107,7 +118,12 @@ func (s *ScheduledTestRunnerService) runScheduled() {
 	var wg sync.WaitGroup
 
 	for _, plan := range plans {
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
 		go func(p *ScheduledTestPlan) {
 			defer wg.Done()
@@ -120,6 +136,36 @@ func (s *ScheduledTestRunnerService) runScheduled() {
 }
 
 func (s *ScheduledTestRunnerService) runOnePlan(ctx context.Context, plan *ScheduledTestPlan) {
+	if plan == nil || plan.NextRunAt == nil || !plan.Enabled || ctx.Err() != nil {
+		return
+	}
+	next, err := computeNextRun(plan.CronExpression, time.Now())
+	if err != nil {
+		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d computeNextRun error: %v", plan.ID, err)
+		return
+	}
+	// Every replica can scan. Only the winner for this plan and due time
+	// may contact the upstream, save a result, or recover an account.
+	start := time.Now()
+	claimCtx, cancel := context.WithTimeout(ctx, scheduledTestClaimTimeout)
+	claimed, err := s.planRepo.ClaimDue(claimCtx, plan, next)
+	cancel()
+	outcome := "lost"
+	if err != nil {
+		outcome = "error"
+	} else if claimed {
+		outcome = "won"
+	}
+	logger.LegacyPrintf("service.scheduled_test_runner",
+		"[ScheduledTestRunner] claim plan=%d period_us=%d attempt_us=%d elapsed_us=%d outcome=%s",
+		plan.ID, plan.NextRunAt.UnixMicro(), start.UnixMicro(), time.Since(start).Microseconds(), outcome)
+	if err != nil {
+		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d claim error: %v", plan.ID, err)
+		return
+	}
+	if !claimed || ctx.Err() != nil {
+		return
+	}
 	result, err := s.accountTestSvc.RunTestBackground(ctx, plan.AccountID, plan.ModelID)
 	if err != nil {
 		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d RunTestBackground error: %v", plan.ID, err)
@@ -133,16 +179,6 @@ func (s *ScheduledTestRunnerService) runOnePlan(ctx context.Context, plan *Sched
 	// Auto-recover account if test succeeded and auto_recover is enabled.
 	if result.Status == "success" && plan.AutoRecover {
 		s.tryRecoverAccount(ctx, plan.AccountID, plan.ID)
-	}
-
-	nextRun, err := computeNextRun(plan.CronExpression, time.Now())
-	if err != nil {
-		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d computeNextRun error: %v", plan.ID, err)
-		return
-	}
-
-	if err := s.planRepo.UpdateAfterRun(ctx, plan.ID, time.Now(), nextRun); err != nil {
-		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d UpdateAfterRun error: %v", plan.ID, err)
 	}
 }
 

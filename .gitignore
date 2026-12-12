@@ -139,6 +139,9 @@ deploy/docker-compose.override.yml
 .gocache/
 vite.config.js
 docs/*
+!docs/multi-instance-lab.md
+!docs/multi-instance-jobs.md
+!docs/multi-instance-config.md
 !docs/MONITORING_REQUIREMENTS.md
 !docs/MONITORING_DEV_PLAN.md
 !docs/MONITORING_API.md

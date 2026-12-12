@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"log"
+	"net/http"
 	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/server/routes"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -18,6 +20,23 @@ import (
 )
 
 const frameSrcRefreshTimeout = 5 * time.Second
+
+// Stop admitting work on existing keep-alive connections too. During the
+// pre-drain interval only readiness changes, allowing the proxy to converge.
+func lifecycleMiddleware(state *lifecycle.State) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.Request.URL.Path {
+		case "/health", "/livez", "/readyz":
+		default:
+			if !state.Accepting() {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready"})
+				return
+			}
+		}
+		c.Request = c.Request.WithContext(lifecycle.WithState(c.Request.Context(), state))
+		c.Next()
+	}
+}
 
 // SetupRouter 配置路由器中间件和路由
 func SetupRouter(

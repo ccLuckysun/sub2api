@@ -50,7 +50,13 @@ func RegisterGatewayRoutes(
 	}
 	clientRequestID := middleware.ClientRequestID()
 	opsErrorLogger := handler.OpsErrorLoggerMiddleware(opsService)
-	endpointNorm := handler.InboundEndpointMiddleware()
+	normalize := handler.InboundEndpointMiddleware()
+	endpointNorm := func(c *gin.Context) {
+		ctx, finish := pkghttputil.WithConcurrencyScope(c.Request.Context())
+		defer finish()
+		c.Request = c.Request.WithContext(ctx)
+		normalize(c)
+	}
 	compositeTarget := compositeTargetPlatformMiddleware(compositeResolver)
 	compositeGeminiTarget := compositeGeminiTargetPlatformMiddleware(compositeResolver)
 

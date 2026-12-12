@@ -1,0 +1,8 @@
+(version 1)
+; Applies only to the unit-test process tree. Keep ephemeral loopback and
+; private Unix listeners used by Go test fixtures. No external networking.
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*") (remote unix-socket (subpath "/private/var/folders")))
+(deny file-read* (regex #"/\\.env($|\\.)"))
+(deny file-read* (regex #"/\\.(docker|ssh|aws|kube|gnupg)/"))

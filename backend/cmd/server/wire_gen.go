@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
@@ -355,7 +356,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	opsSampleSink := provideOpsSampleSink(opsSampleWriter)
 	appStateProbe := provideAppStateProbe(registryAndMetrics, db, redisClient)
 	opsRuntime := monitoring.ProvideOpsRuntime(registryAndMetrics, accountLabels, opsSampleSink, appStateProbe)
-	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient, metricsMiddleware, opsRuntime)
+	state := server.ProvideLifecycle(configConfig, db, redisClient)
+	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient, metricsMiddleware, opsRuntime, state)
 	httpServer := server.ProvideHTTPServer(configConfig, engine)
 	prometheusRegistry := monitoring.ProvideRegistry(registryAndMetrics)
 	monitoringServer := monitoring.ProvideMetricsServer(configConfig, prometheusRegistry)
@@ -378,14 +380,14 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorRunner := service.ProvideChannelMonitorRunner(channelMonitorService, settingService, channelMonitorQuotaFetcher)
 	channelMonitorV2Aggregator := service.ProvideChannelMonitorV2Aggregator(channelMonitorV2Repository, db, settingService)
 	userPlatformQuotaUsageFlusher := service.ProvideUserPlatformQuotaUsageFlusher(configConfig, billingCache, serviceUserPlatformQuotaRepository, timingWheelService)
-	mainApplicationCleanup := provideCleanup(client, redisClient, monitoringServer, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, openAICodexVersionSyncService, claudeCodeVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, geminiCachedContentService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, usageBillingLaneCombiner, balanceNotifyService, digestSessionStore, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, ollamaCloudUsageService, openCodeGoUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager)
-	v := provideOpsCleanup(mainApplicationCleanup, opsRuntime, opsSampleWriter)
+	mainApplicationCleanup := provideCleanup(client, redisClient, monitoringServer, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, openAICodexVersionSyncService, claudeCodeVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, geminiCachedContentService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, usageBillingLaneCombiner, balanceNotifyService, digestSessionStore, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, channelMonitorRunner, channelMonitorV2Aggregator, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, ollamaCloudUsageService, openCodeGoUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager, opsRuntime, opsSampleWriter)
 	application := &Application{
 		Server:        httpServer,
 		MetricsServer: monitoringServer,
 		PromptAudit:   promptService,
 		PluginManager: pluginManager,
-		Cleanup:       v,
+		Lifecycle:     state,
+		Cleanup:       mainApplicationCleanup,
 	}
 	return application, nil
 }
@@ -397,7 +399,8 @@ type Application struct {
 	MetricsServer *monitoring.Server
 	PromptAudit   *securityaudit.PromptService
 	PluginManager *service.PluginManager
-	Cleanup       func()
+	Lifecycle     *lifecycle.State
+	Cleanup       applicationCleanup
 }
 
 // provideAccountLabels reads one deterministic, immutable startup snapshot.
@@ -514,10 +517,17 @@ func provideCleanup(
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
 	pluginManager *service.PluginManager,
+	opsRuntime *monitoring.OpsRuntime,
+	opsWriter *service.OpsSampleWriter,
 ) applicationCleanup {
-	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	return func(ctx context.Context) {
+		// HTTP and WS handlers have finished submitting usage. Flush producers
+		// before closing the billing lanes and their database/cache dependencies.
+		usageRecordWorkerPool.Stop()
+		usageBillingLanes.Stop()
+		log.Print("usage_drain_completed")
+		opsRuntime.Stop()
+		opsWriter.Stop()
 
 		type cleanupStep struct {
 			name string
@@ -711,16 +721,6 @@ func provideCleanup(
 				billingCache.Stop()
 				return nil
 			}},
-			{"UsageRecordWorkerPool", func() error {
-				if usageRecordWorkerPool != nil {
-					usageRecordWorkerPool.Stop()
-				}
-				return nil
-			}},
-			{"UsageBillingLaneCombiner", func() error {
-				usageBillingLanes.Stop()
-				return nil
-			}},
 			{"OAuthService", func() error {
 				oauth.Stop()
 				return nil
@@ -850,23 +850,10 @@ func provideCleanup(
 
 		runParallel(parallelSteps)
 		runSequential(infraSteps)
-
-		select {
-		case <-ctx.Done():
-			log.Printf("[Cleanup] Warning: cleanup timed out after 10 seconds")
-		default:
-			log.Printf("[Cleanup] All cleanup steps completed")
-		}
 	}
 }
 
-// applicationCleanup keeps the existing business cleanup constructor separate
-// from the V2 lifecycle wrapper in the Wire graph.
-type applicationCleanup func()
-
-func provideOpsCleanup(cleanup applicationCleanup, runtime *monitoring.OpsRuntime, writer *service.OpsSampleWriter) func() {
-	return func() { runtime.Stop(); writer.Stop(); cleanup() }
-}
+type applicationCleanup func(context.Context)
 
 // provideAppStateProbe constructs a lightweight, best-effort probe for
 // low-cardinality DB, Redis, and account capacity Prometheus gauges.

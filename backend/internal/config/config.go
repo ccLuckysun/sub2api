@@ -113,6 +113,9 @@ type Config struct {
 	Plugins                 PluginConfig                  `mapstructure:"plugins"`
 	Monitoring              MonitoringConfig              `mapstructure:"monitoring"`
 
+	// Environment-only bootstrap policy, also enforced before setup writes files.
+	MultiInstanceEnabled bool `mapstructure:"-" yaml:"-"`
+
 	// Enforce only API-key spending windows in simple mode.
 	SimpleModeKeyRateLimitEnabled bool `mapstructure:"simple_mode_key_rate_limit_enabled" yaml:"simple_mode_key_rate_limit_enabled"`
 }
@@ -803,6 +806,10 @@ type PricingConfig struct {
 }
 
 type ServerConfig struct {
+	DrainTimeout  time.Duration `mapstructure:"drain_timeout"`   // Total time from signal to process exit.
+	PreDrainDelay time.Duration `mapstructure:"pre_drain_delay"` // Included in DrainTimeout.
+	ReadyTimeout  time.Duration `mapstructure:"ready_timeout"`   // Shared dependency deadline.
+
 	Host                     string    `mapstructure:"host"`
 	Port                     int       `mapstructure:"port"`
 	Mode                     string    `mapstructure:"mode"`                  // debug/release
@@ -1971,12 +1978,16 @@ func Load() (*Config, error) {
 
 // LoadForBootstrap 读取启动阶段配置。
 //
-// 启动阶段允许 jwt.secret 先留空，后续由数据库初始化流程补齐并再次完整校验。
+// 仅单实例模式允许 jwt.secret 先留空，后续由数据库初始化流程补齐并再次完整校验。
 func LoadForBootstrap() (*Config, error) {
 	return load(true)
 }
 
 func load(allowMissingJWTSecret bool) (*Config, error) {
+	multi, envErr := MultiInstanceEnvironment()
+	if envErr != nil {
+		return nil, envErr
+	}
 	viper.SetConfigName("config")
 	viper.SetConfigType("yaml")
 	configureConfigSource(viper.SetConfigFile, viper.AddConfigPath)
@@ -2020,6 +2031,12 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	var cfg Config
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
+	}
+	cfg.MultiInstanceEnabled = multi
+	if multi {
+		allowMissingJWTSecret = false
+		cfg.JWT.Secret = os.Getenv("JWT_SECRET")
+		cfg.Totp.EncryptionKey = os.Getenv("TOTP_ENCRYPTION_KEY")
 	}
 	if trustedProxiesEnvConfigured {
 		cfg.Server.TrustedProxies = normalizeStringSlice(strings.Split(trustedProxiesEnv, ","))
@@ -2219,6 +2236,9 @@ func setDefaults() {
 	viper.SetDefault("simple_mode_key_rate_limit_enabled", false)
 
 	// Server
+	viper.SetDefault("server.drain_timeout", 30*time.Second)
+	viper.SetDefault("server.pre_drain_delay", 2500*time.Millisecond)
+	viper.SetDefault("server.ready_timeout", 750*time.Millisecond)
 	viper.SetDefault("server.host", "0.0.0.0")
 	viper.SetDefault("server.port", 8080)
 	viper.SetDefault("server.mode", "release")
@@ -2912,6 +2932,11 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if c.MultiInstanceEnabled {
+		if err := validateSharedSecrets(c.JWT.Secret, c.Totp.EncryptionKey); err != nil {
+			return err
+		}
+	}
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
 	}
@@ -2934,6 +2959,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Plugins.StartTimeoutSeconds < 1 || c.Plugins.StartTimeoutSeconds > 120 {
 		return fmt.Errorf("plugins.start_timeout_seconds must be between 1 and 120")
+	}
+	if c.Server.DrainTimeout <= 0 {
+		return fmt.Errorf("server.drain_timeout must be positive")
+	}
+	if c.Server.PreDrainDelay < 0 || c.Server.PreDrainDelay >= c.Server.DrainTimeout {
+		return fmt.Errorf("server.pre_drain_delay must be non-negative and shorter than server.drain_timeout")
+	}
+	if c.Server.ReadyTimeout <= 0 {
+		return fmt.Errorf("server.ready_timeout must be positive")
 	}
 	if c.Server.ReadHeaderTimeout < 1 || c.Server.ReadHeaderTimeout > 60 {
 		return fmt.Errorf("server.read_header_timeout must be between 1 and 60 seconds")
