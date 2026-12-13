@@ -1,0 +1,12 @@
+node-name: us2
+node-ip: 10.88.0.2
+advertise-address: 10.88.0.2
+tls-san: ["10.88.0.2"]
+flannel-iface: wg0
+flannel-backend: vxlan
+cluster-cidr: 10.42.0.0/16
+service-cidr: 10.43.0.0/16
+disable: [traefik, servicelb]
+secrets-encryption: true
+write-kubeconfig-mode: "0600"
+node-label: ["sub2api.io/site=us2"]

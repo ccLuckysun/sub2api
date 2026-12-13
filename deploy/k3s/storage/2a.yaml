@@ -1,0 +1,300 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: p2a-us2-pg
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 12Gi
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /srv/sub2api-2a/pg
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - us2
+  claimRef:
+    name: pg
+    namespace: sub2api-2a
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pg
+  labels:
+    sub2api.io/phase: 2a
+  namespace: sub2api-2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  volumeName: p2a-us2-pg
+  resources:
+    requests:
+      storage: 12Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: p2a-us2-redis
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 2Gi
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /srv/sub2api-2a/redis
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - us2
+  claimRef:
+    name: redis
+    namespace: sub2api-2a
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis
+  labels:
+    sub2api.io/phase: 2a
+  namespace: sub2api-2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  volumeName: p2a-us2-redis
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: p2a-us2-app
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 2Gi
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /srv/sub2api-2a/app
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - us2
+  claimRef:
+    name: app
+    namespace: sub2api-2a
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: app
+  labels:
+    sub2api.io/phase: 2a
+  namespace: sub2api-2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  volumeName: p2a-us2-app
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: p2a-us2-caddy
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 1Gi
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /srv/sub2api-2a/caddy
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - us2
+  claimRef:
+    name: caddy
+    namespace: sub2api-2a
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: caddy
+  labels:
+    sub2api.io/phase: 2a
+  namespace: sub2api-2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  volumeName: p2a-us2-caddy
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: p2a-us2-prometheus
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 3Gi
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /srv/sub2api-2a/prometheus
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - us2
+  claimRef:
+    name: prometheus
+    namespace: sub2api-2a
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus
+  labels:
+    sub2api.io/phase: 2a
+  namespace: sub2api-2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  volumeName: p2a-us2-prometheus
+  resources:
+    requests:
+      storage: 3Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: p2a-us2-grafana
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 1Gi
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /srv/sub2api-2a/grafana
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - us2
+  claimRef:
+    name: grafana
+    namespace: sub2api-2a
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana
+  labels:
+    sub2api.io/phase: 2a
+  namespace: sub2api-2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  volumeName: p2a-us2-grafana
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: p2a-us2-alertmanager
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  capacity:
+    storage: 1Gi
+  persistentVolumeReclaimPolicy: Retain
+  local:
+    path: /srv/sub2api-2a/alertmanager
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - us2
+  claimRef:
+    name: alertmanager
+    namespace: sub2api-2a
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: alertmanager
+  labels:
+    sub2api.io/phase: 2a
+  namespace: sub2api-2a
+spec:
+  storageClassName: ''
+  accessModes:
+  - ReadWriteOnce
+  volumeName: p2a-us2-alertmanager
+  resources:
+    requests:
+      storage: 1Gi

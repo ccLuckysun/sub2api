@@ -1,0 +1,244 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pg
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: pg
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: pg
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: pg
+        image: {{ .Values.images.pg | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 5432
+        resources:
+          requests:
+            cpu: 25m
+            memory: 256Mi
+          limits:
+            memory: 640Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - postgres
+        - -c
+        - max_connections=100
+        - -c
+        - shared_buffers=128MB
+        - -c
+        - work_mem=2MB
+        env:
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: p2a-pg
+              key: POSTGRES_PASSWORD
+        - name: DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: p2a-app
+              key: DATABASE_PASSWORD
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -ec
+            - PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d p2a -Atc "SELECT 1" | grep -qx 1
+          periodSeconds: 5
+          timeoutSeconds: 3
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql
+        - name: pg-init
+          mountPath: /docker-entrypoint-initdb.d
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: pg
+      - name: pg-init
+        configMap:
+          name: pg-init
+  serviceName: pg
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: pg
+  ports:
+  - name: main
+    port: 5432
+    targetPort: main
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: redis
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: redis
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: redis
+        image: {{ .Values.images.redis | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 6379
+        resources:
+          requests:
+            cpu: 25m
+            memory: 96Mi
+          limits:
+            memory: 320Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - sh
+        - -ec
+        - printf 'requirepass %s\n' "$REDIS_PASSWORD" | redis-server - --appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction
+          --dir /data
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: p2a-redis
+              key: REDIS_PASSWORD
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -ec
+            - REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli PING | grep -qx PONG
+          periodSeconds: 5
+          timeoutSeconds: 3
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: redis
+  serviceName: redis
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: redis
+  ports:
+  - name: main
+    port: 6379
+    targetPort: main
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pg
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  podSelector:
+    matchLabels:
+      app: pg
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: app-b
+    ports:
+    - port: 5432
+      protocol: TCP
+  - from:
+    - podSelector:
+        matchLabels:
+          app: restore-b
+    ports:
+    - port: 5432
+      protocol: TCP
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: app-b
+    ports:
+    - port: 6379
+      protocol: TCP
+  egress: []

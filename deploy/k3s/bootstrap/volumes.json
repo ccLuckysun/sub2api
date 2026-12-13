@@ -1,0 +1,1 @@
+{"pg":"70:70","redis":"999:1000","app":"1000:1000","caddy":"1000:1000","prometheus":"65534:65534","grafana":"472:472","alertmanager":"65534:65534","backups":"0:0","metrics":"0:0"}

@@ -1,0 +1,14 @@
+[Unit]
+Description=2A metrics
+After=k3s.service
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/sbin/sub2api-2a-metrics
+Nice=10
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/sub2api-2a/metrics /run
+Environment=HOME=/run/sub2api-2a-metrics
+RuntimeDirectory=sub2api-2a-metrics
+TimeoutStartSec=15min

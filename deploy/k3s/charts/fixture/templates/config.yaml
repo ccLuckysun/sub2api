@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mock-code
+  labels: {sub2api.io/phase: 2a}
+data:
+{{ (.Files.Glob "files/*.py").AsConfig | indent 2 }}

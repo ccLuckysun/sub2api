@@ -1,0 +1,20 @@
+{
+  "mode": "reference",
+  "source": "Phase 2A v1.1 section 10, 30 min reference only, no production peak data",
+  "http_rps": 5,
+  "sse_concurrency": 10,
+  "sse_seconds": 20,
+  "ws_concurrency": 2,
+  "ws_interval_seconds": 15,
+  "http_body_bytes": 4096,
+  "baseline_minutes": 5,
+  "warmup_minutes": 3,
+  "steady_minutes": 15,
+  "backup_after_minutes": 10,
+  "burst_factor": 1.5,
+  "burst_minutes": 2,
+  "recovery_minutes": 5,
+  "sample_seconds": 5,
+  "http_p95_ms": 2000,
+  "sse_first_delta_p95_ms": 3000
+}

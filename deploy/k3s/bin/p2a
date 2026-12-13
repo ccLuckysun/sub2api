@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Fail closed, preserve previous attempts and never emit raw invocation errors."""
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import time
+
+import business
+import capacity
+import cases
+import host
+import offline
+import recovery
+import release
+from core import (
+    CHARTS,
+    RUN,
+    Blocked,
+    E,
+    P,
+    digest,
+    environment,
+    evidence,
+    get,
+    guard,
+    latest,
+    need,
+    save,
+    ssh,
+)
+
+TOOLS = Path(sys.argv[0]).name
+NAMES = [
+    "offline",
+    "cluster",
+    "persistence",
+    "isolation",
+    "bootstrap",
+    "smoke",
+    "monitoring",
+    "acme-staging",
+    "edge",
+    "business",
+    "billing",
+    "streams",
+    "backup-now",
+    "backup-pull",
+    "fault",
+    "drain",
+    "release",
+    "reconcile",
+    "restore",
+    "restore-smoke",
+    "restore-stop",
+    "load",
+    "observe",
+    "verify",
+]
+
+
+def cli():
+    p = argparse.ArgumentParser(
+        description="Isolated US2 Phase 2A · run from repository root with frozen environment"
+    )
+    if TOOLS == "host":
+        p.add_argument(
+            "action", choices=["plan", "apply", "restore", "register", "confirm"]
+        )
+        p.add_argument(
+            "part",
+            choices=[
+                "firewall",
+                "network",
+                "k3s",
+                "storage",
+                "backup",
+                "cluster",
+                "https",
+            ],
+        )
+        for key in ["host-firewall", "rescue-verified"]:
+            p.add_argument("--" + key, action="store_true")
+    elif TOOLS == "secrets":
+        p.add_argument("action", choices=["init", "monitoring", "edge"])
+        p.add_argument(
+            "--prepare-only",
+            action="store_true",
+            help="edge: save hidden input locally without any cluster access",
+        )
+    elif TOOLS == "publish":
+        p.add_argument("action", choices=["deploy", "rollback", "build"])
+        p.add_argument("name", choices=CHARTS)
+        p.add_argument("--revision", type=int)
+        p.add_argument("--bootstrap", action="store_true")
+        p.add_argument(
+            "--reuse-app",
+            action="store_true",
+            help="reapply app configuration with the same previously verified image",
+        )
+        p.add_argument("--acme", choices=["staging", "production"])
+    elif TOOLS == "check":
+        p.add_argument("case", choices=NAMES)
+        p.add_argument(
+            "--reuse-transfer",
+            type=int,
+            help="cluster: reference an earlier identity-bound full transfer in this RUN and check 64 KiB now",
+        )
+        p.add_argument("--dependency", choices=["pg", "redis"])
+        p.add_argument(
+            "--profile",
+            type=Path,
+            help="load: frozen RUN load-profile-short.json (reference only) or load-profile.json (full)",
+        )
+        p.add_argument(
+            "--hours",
+            type=int,
+            default=24,
+            help="optional synthetic observe only, never required for 2A",
+        )
+        p.add_argument("--compare-restored", action="store_true")
+        p.add_argument("--from", dest="source", choices=["mac"])
+        p.add_argument("--new-database", action="store_true")
+    return p.parse_args()
+
+
+def verify():
+    required = [n for n in NAMES if n not in ("fault", "observe", "verify")] + [
+        "fault-pg",
+        "fault-redis",
+        "compare-restored",
+    ]
+    for n in required:
+        latest(n)
+    # Absence is fine. Never hide an interrupted or failed optional run.
+    if (E / "observe").exists():
+        latest("observe")
+    need(
+        not (P / "fault.active").exists()
+        and not get("pods", "-l", "app in (restore-redis,restore-b)")["items"],
+        "residual fault or restore",
+    )
+    need(
+        not ssh("systemctl list-timers 'p2a-resume-*' --no-legend"),
+        "recovery timer active",
+    )
+    need(
+        all(get("sts", d)["status"]["readyReplicas"] == 1 for d in ("pg", "redis")),
+        "dependency down",
+    )
+    cases.backup_gate()
+    business.reconcile()
+    return {"verified": required, "decision": "manual A01-A12 review required"}
+
+
+def dispatch(a, folder):
+    if a.case == "offline":
+        return offline.run(folder)
+    guard()
+    if a.case != "fault":
+        need(not (P / "fault.active").exists(), "uncleared fault")
+    if a.case == "fault":
+        need(a.dependency, "--dependency required")
+        cases.backup_gate()
+        return business.fault(a.dependency, folder)
+    if a.case == "restore":
+        need(a.new_database and a.source == "mac", "--from mac --new-database required")
+    return {
+        "cluster": lambda: cases.cluster_case(folder, a.reuse_transfer),
+        "persistence": cases.persistence,
+        "isolation": cases.isolation,
+        "bootstrap": cases.bootstrap,
+        "smoke": business.smoke,
+        "monitoring": cases.monitoring,
+        "acme-staging": cases.staging,
+        "edge": cases.edge,
+        "business": business.identity_case,
+        "billing": lambda: business.bill(10),
+        "streams": business.streams,
+        "backup-now": recovery.backup_now,
+        "backup-pull": recovery.pull,
+        "drain": cases.drain,
+        "release": lambda: cases.release_case(folder),
+        "reconcile": lambda: business.reconcile(a.compare_restored),
+        "restore": recovery.restore,
+        "restore-smoke": recovery.restore_smoke,
+        "restore-stop": recovery.stop,
+        "load": lambda: capacity.load(folder, a.profile),
+        "observe": lambda: capacity.observe(folder, a.hours),
+        "verify": verify,
+    }[a.case]()
+
+
+def check(a):
+    name = a.case
+    if name == "fault" and a.dependency:
+        name += "-" + a.dependency
+    if name == "reconcile" and a.compare_restored:
+        name = "compare-restored"
+    folder = evidence(name)
+    verdict = {
+        "run": RUN,
+        "case": name,
+        "started": time.time(),
+        "expected": "Phase 2A v1.2 " + name,
+        "actual": {},
+        "exit": 1,
+        "status": "FAIL",
+        "recovered": False,
+    }
+    try:
+        result = dispatch(a, folder)
+        need(
+            result and not (P / "fault.active").exists(), "no result or residual fault"
+        )
+        save(folder / "result.json", result)
+        verdict.update(status="PASS", actual=result, exit=0, recovered=True)
+    except BaseException as exc:
+        verdict.update(
+            status="BLOCKED"
+            if isinstance(exc, (Blocked, FileNotFoundError))
+            else "FAIL",
+            actual={
+                "error": str(exc) if isinstance(exc, Blocked) else type(exc).__name__
+            },
+        )
+        raise
+    finally:
+        verdict.update(
+            ended=time.time(),
+            evidence={p.name: digest(p) for p in folder.iterdir() if p.is_file()},
+        )
+        save(folder / "verdict.json", verdict)
+        print(verdict["status"], folder.relative_to(E))
+
+
+def main():
+    a = cli()
+    environment()
+    if TOOLS == "host":
+        host.run(a)
+    elif TOOLS == "secrets":
+        release.create_secrets(a.action, a.prepare_only)
+    elif TOOLS == "publish":
+        if a.action == "build":
+            need(a.name in ("app", "edge"), "app or edge only")
+            save(E / (a.name + "-rebuild.json"), release.build.build(a.name, RUN), True)
+        else:
+            need(
+                (a.action == "rollback") == (a.revision is not None)
+                and (a.revision is None or a.revision > 0),
+                "explicit positive rollback revision",
+            )
+            release.deploy(
+                a.name, a.bootstrap, a.acme, rollback=a.revision, reuse_app=a.reuse_app
+            )
+    elif TOOLS == "check":
+        check(a)
+    else:
+        raise Blocked("use host, check, publish or secrets")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # noqa: BLE001 - suppress errors containing sensitive arguments
+        print(
+            "STOP",
+            str(exc) if isinstance(exc, Blocked) else type(exc).__name__,
+            file=sys.stderr,
+        )
+        sys.exit(1)

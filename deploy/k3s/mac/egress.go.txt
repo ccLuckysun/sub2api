@@ -1,0 +1,26 @@
+package conn
+
+import (
+	"golang.org/x/sys/unix"
+	"net"
+	"syscall"
+)
+
+// Bind only the encrypted US2 transport socket. No system route or DNS changes.
+func init() {
+	controlFns = append(controlFns, func(network, addr string, c syscall.RawConn) error {
+		if network != "udp4" {
+			return nil
+		}
+		nic, err := net.InterfaceByName("en0")
+		if err != nil {
+			return err
+		}
+		var setErr error
+		err = c.Control(func(fd uintptr) { setErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, nic.Index) })
+		if err != nil {
+			return err
+		}
+		return setErr
+	})
+}

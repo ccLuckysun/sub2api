@@ -1,0 +1,115 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: mock
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: mock
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: mock
+        image: {{ .Values.images.mock | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 9000
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            memory: 96Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        command:
+        - python
+        - -B
+        - /test/server.py
+        readinessProbe:
+          tcpSocket:
+            port: 9000
+        volumeMounts:
+        - name: mock-code
+          mountPath: /test
+          readOnly: true
+      volumes:
+      - name: mock-code
+        configMap:
+          name: mock-code
+  strategy:
+    type: Recreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: mock
+  ports:
+  - name: main
+    port: 9000
+    targetPort: main
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mock
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  podSelector:
+    matchLabels:
+      app: mock
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: app-b
+    ports:
+    - port: 9000
+      protocol: TCP
+  - from:
+    - podSelector:
+        matchLabels:
+          app: restore-b
+    ports:
+    - port: 9000
+      protocol: TCP
+  - from:
+    - podSelector:
+        matchLabels:
+          app: alertmanager
+    ports:
+    - port: 9000
+      protocol: TCP
+  egress: []

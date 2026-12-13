@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-config
+  labels: {sub2api.io/phase: 2a}
+data:
+  Caddyfile: |
+    {
+        admin off
+        persist_config off
+        auto_https disable_redirects
+        acme_ca https://acme{{ if eq .Values.acme "staging" }}-staging{{ end }}-v02.api.letsencrypt.org/directory
+        servers {
+            protocols h1 h2
+        }
+    }
+    p2a.xiaohust.dpdns.org {
+        tls {
+            dns cloudflare {env.CF_API_TOKEN}
+        }
+        @probe {
+            method GET
+            path /readyz
+            expression `{http.request.orig_uri} == "/readyz" && {http.request.header.X-Probe-Token} == "{$PROBE_TOKEN}"`
+        }
+        @private path /readyz* /livez* /health* /metrics* /setup* /api/v1/setup*
+        route {
+            handle @probe {
+                reverse_proxy app-b:8080 {
+                    header_up -X-Probe-Token
+                    lb_retries 0
+                }
+            }
+            handle @private {
+                header X-P2A-Rejected 1
+                respond 404
+            }
+            handle {
+                reverse_proxy app-b:8080 {
+                    header_up -X-Probe-Token
+                    health_uri /readyz
+                    health_interval 1s
+                    health_timeout 1s
+                    health_status 200
+                    health_fails 2
+                    health_passes 2
+                    lb_retries 0
+                }
+            }
+        }
+    }

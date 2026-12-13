@@ -1,0 +1,523 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: prometheus
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: prometheus
+        image: {{ .Values.images.prometheus | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 9090
+        resources:
+          requests:
+            cpu: 25m
+            memory: 128Mi
+          limits:
+            memory: 288Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - --config.file=/etc/prometheus/prometheus.yml
+        - --storage.tsdb.path=/prometheus
+        - --storage.tsdb.retention.time=3d
+        - --storage.tsdb.retention.size=2GB
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: 9090
+          periodSeconds: 2
+          timeoutSeconds: 1
+          failureThreshold: 2
+          successThreshold: 1
+        volumeMounts:
+        - name: data
+          mountPath: /prometheus
+        - name: prom-config
+          mountPath: /etc/prometheus
+          readOnly: true
+        - name: prom-rules
+          mountPath: /etc/prometheus/rules
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: prometheus
+      - name: prom-config
+        configMap:
+          name: prom-config
+      - name: prom-rules
+        configMap:
+          name: prom-rules
+  strategy:
+    type: Recreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: prometheus
+  ports:
+  - name: main
+    port: 9090
+    targetPort: main
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: alertmanager
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: alertmanager
+        image: {{ .Values.images.alertmanager | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 9093
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - --config.file=/etc/alertmanager/alertmanager.yml
+        - --storage.path=/alertmanager
+        - --cluster.listen-address=
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: 9093
+          periodSeconds: 2
+          timeoutSeconds: 1
+          failureThreshold: 2
+          successThreshold: 1
+        volumeMounts:
+        - name: data
+          mountPath: /alertmanager
+        - name: alert-config
+          mountPath: /etc/alertmanager
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: alertmanager
+      - name: alert-config
+        configMap:
+          name: alert-config
+  strategy:
+    type: Recreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: alertmanager
+  ports:
+  - name: main
+    port: 9093
+    targetPort: main
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: grafana
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: grafana
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: grafana
+        image: {{ .Values.images.grafana | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 3000
+        resources:
+          requests:
+            cpu: 25m
+            memory: 128Mi
+          limits:
+            memory: 320Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        # Load only the image-bundled data source. Ignore old volume plugin downloads.
+        - name: GF_PATHS_PLUGINS
+          value: /tmp/p2a-plugins
+        - name: GF_PLUGINS_PREINSTALL_DISABLED
+          value: 'true'
+        - name: GF_PLUGINS_PREINSTALL_AUTO_UPDATE
+          value: 'false'
+        - name: GF_PLUGINS_PLUGIN_ADMIN_ENABLED
+          value: 'false'
+        - name: GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED
+          value: 'true'
+        - name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES
+          value: 'false'
+        - name: GF_SECURITY_DISABLE_GRAVATAR
+          value: 'true'
+        - name: GF_PLUGINS_DISABLE_PLUGINS
+          value: cloudwatch,elasticsearch,grafana-postgresql-datasource,grafana-pyroscope-datasource,influxdb,jaeger,loki,mssql,mysql,opentsdb,stackdriver,tempo,zipkin
+        - name: GOMEMLIMIT
+          value: 165MiB
+        - name: GOMAXPROCS
+          value: '2'
+        - name: GF_USERS_ALLOW_SIGN_UP
+          value: 'false'
+        - name: GF_AUTH_ANONYMOUS_ENABLED
+          value: 'false'
+        - name: GF_ANALYTICS_REPORTING_ENABLED
+          value: 'false'
+        - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+          value: 'false'
+        - name: GF_SECURITY_ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: p2a-grafana
+              key: GF_SECURITY_ADMIN_PASSWORD
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: 3000
+          periodSeconds: 10
+          timeoutSeconds: 1
+          failureThreshold: 5
+          successThreshold: 1
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/grafana
+        - name: dashboards
+          mountPath: /etc/grafana/dashboards/v2
+          readOnly: true
+        - name: provider
+          mountPath: /etc/grafana/provisioning/dashboards
+          readOnly: true
+        - name: datasource
+          mountPath: /etc/grafana/provisioning/datasources
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: grafana
+      - name: dashboards
+        configMap:
+          name: dashboards
+      - name: provider
+        configMap:
+          name: provider
+      - name: datasource
+        configMap:
+          name: datasource
+  strategy:
+    type: Recreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: grafana
+  ports:
+  - name: main
+    port: 3000
+    targetPort: main
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: node-exporter
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: node-exporter
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: node-exporter
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: node-exporter
+        image: {{ .Values.images.node | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 9100
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - --path.procfs=/host/proc
+        - --path.sysfs=/host/sys
+        - --path.rootfs=/host/root
+        - --collector.textfile.directory=/host/root/srv/sub2api-2a/metrics
+        volumeMounts:
+        - name: proc
+          mountPath: /host/proc
+          readOnly: true
+        - name: sys
+          mountPath: /host/sys
+          readOnly: true
+        - name: root
+          mountPath: /host/root
+          readOnly: true
+      volumes:
+      - name: proc
+        hostPath:
+          path: /proc
+          type: Directory
+      - name: sys
+        hostPath:
+          path: /sys
+          type: Directory
+      - name: root
+        hostPath:
+          path: /
+          type: Directory
+  strategy:
+    type: Recreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: node-exporter
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: node-exporter
+  ports:
+  - name: main
+    port: 9100
+    targetPort: main
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-state-metrics
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: kube-state-metrics
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: kube-state-metrics
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: kube-state-metrics
+        image: {{ .Values.images.ksm | quote }}
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: main
+          containerPort: 8080
+        resources:
+          requests:
+            cpu: 25m
+            memory: 32Mi
+          limits:
+            memory: 96Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        args:
+        - --resources=pods,nodes,deployments,statefulsets
+        - --namespaces=sub2api-2a
+      volumes: []
+      serviceAccountName: p2a-ksm
+  strategy:
+    type: Recreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kube-state-metrics
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: kube-state-metrics
+  ports:
+  - name: main
+    port: 8080
+    targetPort: main
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: p2a-ksm
+  labels:
+    sub2api.io/phase: 2a
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: p2a-ksm
+  labels:
+    sub2api.io/phase: 2a
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  - nodes
+  verbs:
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  - statefulsets
+  verbs:
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: p2a-ksm
+  labels:
+    sub2api.io/phase: 2a
+subjects:
+- kind: ServiceAccount
+  name: p2a-ksm
+  namespace: sub2api-2a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: p2a-ksm

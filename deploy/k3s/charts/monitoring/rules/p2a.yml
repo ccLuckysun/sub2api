@@ -1,0 +1,21 @@
+groups:
+- name: p2a
+  rules:
+  - alert: P2AUnavailable
+    expr: up == 0 or kube_node_status_condition{condition="Ready",status="true"} == 0 or kube_deployment_status_replicas_available{deployment="app-b"} < 1
+  - alert: P2ARestart
+    expr: increase(kube_pod_container_status_restarts_total[5m]) > 0 or kube_pod_container_status_last_terminated_reason{reason="OOMKilled"} == 1
+  - alert: P2AMemory
+    expr: node_memory_MemAvailable_bytes < 536870912
+  - alert: P2ADisk
+    expr: node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} < 0.2
+  - alert: P2AConnections
+    expr: p2a_pg_connections > 55 or absent(p2a_pg_connections)
+  - alert: P2ARedis
+    expr: increase(p2a_redis_evictions[5m]) > 0 or increase(p2a_redis_oom[5m]) > 0 or p2a_redis_memory > 228170137
+  - alert: P2ABackup
+    expr: time() - p2a_backup_timestamp > 93600 or absent(p2a_backup_timestamp)
+  - alert: P2AOffsiteBackup
+    expr: time() - p2a_offsite_backup_timestamp > 93600 or absent(p2a_offsite_backup_timestamp)
+  - alert: P2ACertificate
+    expr: p2a_cert_expiry - time() < 1209600 or absent(p2a_cert_expiry)

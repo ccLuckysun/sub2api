@@ -1,0 +1,1 @@
+{"mode":"reference","source":"2A reference only","http_rps":5,"sse_concurrency":10,"sse_seconds":20,"ws_concurrency":2,"ws_interval_seconds":15,"http_body_bytes":4096,"warmup_minutes":10,"steady_minutes":60,"burst_factor":1.5,"burst_minutes":5,"sample_seconds":5,"http_p95_ms":2000,"sse_first_delta_p95_ms":3000}

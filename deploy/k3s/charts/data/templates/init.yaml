@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pg-init
+  labels: {sub2api.io/phase: 2a}
+data:
+  01-role.sql: |
+    \getenv dbpass DATABASE_PASSWORD
+    CREATE ROLE p2a_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'dbpass';
+    GRANT CONNECT ON DATABASE postgres TO p2a_app;
+    CREATE DATABASE p2a OWNER p2a_app;
+    REVOKE CONNECT ON DATABASE p2a FROM PUBLIC;
+    GRANT CONNECT ON DATABASE p2a TO p2a_app;

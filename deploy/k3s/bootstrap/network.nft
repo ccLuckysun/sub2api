@@ -1,0 +1,32 @@
+# US2 only. Source addresses may roam. Only authenticated wg0 carries management.
+table inet sub2api_2a {
+ set ssh_clients {
+  type ipv4_addr
+  flags dynamic,timeout
+  timeout 2m
+  size 4096
+ }
+ set test_https {
+  type ipv4_addr
+ }
+ chain incoming {
+  type filter hook input priority -10; policy accept;
+  iifname "PUBLIC_IF" ct state invalid counter drop
+  iifname "PUBLIC_IF" ct state established,related accept
+  iifname "PUBLIC_IF" meta nfproto ipv4 udp sport 67 udp dport 68 accept
+  iifname "PUBLIC_IF" meta nfproto ipv4 tcp dport 22 ct state new tcp flags & (syn | ack) == syn update @ssh_clients { ip saddr limit rate 15/minute burst 25 packets } counter accept
+  iifname "PUBLIC_IF" meta nfproto ipv4 udp dport 51820 counter accept
+  iifname "PUBLIC_IF" counter drop
+  iifname "wg0" ip saddr 10.88.0.3 ip daddr 10.88.0.2 tcp dport { 22, 6443 } counter accept
+  iifname "wg0" ip saddr 10.88.0.3 ip daddr 10.88.0.2 icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } accept
+  iifname "wg0" ip saddr @test_https ip daddr 10.88.0.2 tcp dport 443 accept
+  iifname "wg0" counter drop
+ }
+ chain ingress {
+  type filter hook forward priority -10; policy accept;
+  iifname "PUBLIC_IF" ct state established,related ct direction reply accept
+  iifname "PUBLIC_IF" counter drop
+  iifname "wg0" ip saddr @test_https ct original ip daddr 10.88.0.2 ct status dnat ct original proto-dst 443 tcp dport 443 accept
+  iifname "wg0" counter drop
+ }
+}

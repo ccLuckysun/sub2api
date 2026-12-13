@@ -1,0 +1,7 @@
+[Unit]
+Description=2A backup schedule
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target

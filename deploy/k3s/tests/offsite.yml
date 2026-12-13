@@ -1,0 +1,23 @@
+rule_files:
+  - /etc/prometheus/rules/p2a.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'p2a_offsite_backup_timestamp'
+        values: '-93600 -93600 120 stale'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: P2AOffsiteBackup
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: P2AOffsiteBackup
+        exp_alerts:
+          - exp_labels: {}
+      - eval_time: 2m
+        alertname: P2AOffsiteBackup
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: P2AOffsiteBackup
+        exp_alerts:
+          - exp_labels: {}

@@ -1,0 +1,68 @@
+{{- range $dir, $name := dict "rules" "prom-rules" "provider" "provider" "datasource" "datasource" "dashboards" "dashboards" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  labels: {sub2api.io/phase: 2a}
+data:
+{{ ($.Files.Glob (printf "%s/*" $dir)).AsConfig | indent 2 }}
+{{ if and (eq $dir "rules") $.Values.alertTest }}
+  rehearsal.yml: |
+    groups:
+    - name: rehearsal
+      rules:
+      - alert: P2ARehearsal
+        expr: vector(1)
+{{ end }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alert-config
+  labels: {sub2api.io/phase: 2a}
+data:
+  alertmanager.yml: |
+    route:
+      receiver: discard
+      group_wait: 5s
+      group_interval: 10s
+      routes:
+      - matchers: ['alertname="P2ARehearsal"']
+        receiver: mock
+    receivers:
+    - name: discard
+    - name: mock
+      webhook_configs:
+      - url: http://mock:9000/receive/{{ .Values.run }}
+        send_resolved: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prom-config
+  labels: {sub2api.io/phase: 2a}
+data:
+  prometheus.yml: |
+    global: {scrape_interval: 30s, evaluation_interval: 15s}
+    rule_files: [/etc/prometheus/rules/*.yml]
+    alerting:
+      alertmanagers:
+      - static_configs: [{targets: ["alertmanager:9093"]}]
+    scrape_configs:
+    - job_name: sub2api
+      scrape_native_histograms: true
+      always_scrape_classic_histograms: true
+      native_histogram_bucket_limit: 200
+      static_configs:
+      - targets: ["app-b:9091"]
+        labels: {instance: b, node: us2, pod: app-b}
+    - job_name: node
+      static_configs: [{targets: ["node-exporter:9100"], labels: {instance: us2}}]
+    - job_name: kube-state-metrics
+      static_configs: [{targets: ["kube-state-metrics:8080"]}]
+    - job_name: prometheus
+      static_configs: [{targets: ["localhost:9090"]}]
+    - job_name: alertmanager
+      static_configs: [{targets: ["alertmanager:9093"]}]

@@ -1,0 +1,7 @@
+[Unit]
+Description=2A metrics schedule
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30s
+[Install]
+WantedBy=timers.target

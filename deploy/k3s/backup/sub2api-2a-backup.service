@@ -1,0 +1,14 @@
+[Unit]
+Description=2A backup
+After=k3s.service
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/sbin/sub2api-2a-backup
+Nice=10
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/sub2api-2a/backups /run
+Environment=HOME=/run/sub2api-2a-backup
+RuntimeDirectory=sub2api-2a-backup
+TimeoutStartSec=15min

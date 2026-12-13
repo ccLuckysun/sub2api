@@ -1,0 +1,6 @@
+!charts/data/
+!/tests/
+!/tests/**
+.ruff_cache/
+__pycache__/
+*.pyc

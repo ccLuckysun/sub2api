@@ -1,0 +1,14 @@
+[Unit]
+Description=US2 Phase 2A host ingress policy
+DefaultDependencies=no
+After=local-fs.target nftables.service ufw.service
+Before=network-pre.target shutdown.target wg-quick@wg0.service k3s.service
+Wants=network-pre.target
+Conflicts=shutdown.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/sub2api-2a/network.nft
+ExecStop=/usr/sbin/nft delete table inet sub2api_2a
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: p2a-view, namespace: sub2api-2a, labels: {sub2api.io/phase: 2a}}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: p2a-view, labels: {sub2api.io/phase: 2a}}
+rules:
+- apiGroups: [""]
+  resources: [nodes, namespaces, pods, services, persistentvolumeclaims]
+  verbs: [get, list, watch]
+- apiGroups: [apps]
+  resources: [deployments, replicasets, daemonsets, statefulsets]
+  verbs: [get, list, watch]
+- apiGroups: [metrics.k8s.io]
+  resources: [nodes, pods]
+  verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: p2a-view, labels: {sub2api.io/phase: 2a}}
+subjects: [{kind: ServiceAccount, name: p2a-view, namespace: sub2api-2a}]
+roleRef: {kind: ClusterRole, name: p2a-view, apiGroup: rbac.authorization.k8s.io}

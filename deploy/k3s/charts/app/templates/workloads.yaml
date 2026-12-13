@@ -1,0 +1,291 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-b
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      sub2api.io/phase: 2a
+      app: app-b
+      instance: b
+  template:
+    metadata:
+      labels:
+        sub2api.io/phase: 2a
+        app: app-b
+        instance: b
+    spec:
+      nodeSelector:
+        sub2api.io/site: us2
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      # Wait for per-pod CNI policy convergence before the one-shot migration lock.
+      initContainers:
+      - name: wait-for-data
+        image: {{ .Values.images.mock | quote }}
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+        resources:
+          requests: {cpu: 10m, memory: 12Mi}
+          limits: {cpu: 100m, memory: 32Mi}
+        env:
+        - name: REDIS_HOST
+          value: redis
+        command:
+        - python
+        - -B
+        - -c
+        - |
+          import os, socket, time
+          deadline = time.monotonic() + 90
+          while time.monotonic() < deadline:
+              try:
+                  for endpoint in (("pg", 5432), (os.environ["REDIS_HOST"], 6379)):
+                      socket.create_connection(endpoint, timeout=2).close()
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("data services unavailable")
+      containers:
+      - name: app-b
+        image: {{ .Values.images.app | quote }}
+        imagePullPolicy: Never
+        ports:
+        - name: main
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9091
+        resources:
+          requests:
+            cpu: 25m
+            memory: 384Mi
+          limits:
+            memory: 850Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: MULTI_INSTANCE_ENABLED
+          value: 'true'
+        - name: RUN_MODE
+          value: standard
+        - name: INSTANCE_ID
+          value: b
+        - name: SERVER_HOST
+          value: 0.0.0.0
+        - name: SERVER_PORT
+          value: '8080'
+        - name: SERVER_READY_TIMEOUT
+          value: 750ms
+        - name: SERVER_PRE_DRAIN_DELAY
+          value: 2500ms
+        - name: SERVER_DRAIN_TIMEOUT
+          value: 30s
+        - name: DATABASE_HOST
+          value: pg
+        - name: DATABASE_DBNAME
+          value: p2a
+        - name: DATABASE_USER
+          value: p2a_app
+        - name: DATABASE_PORT
+          value: '5432'
+        - name: DATABASE_SSLMODE
+          value: disable
+        - name: DATABASE_MAX_OPEN_CONNS
+          value: '30'
+        - name: DATABASE_MAX_IDLE_CONNS
+          value: '8'
+        - name: REDIS_HOST
+          value: redis
+        - name: REDIS_PORT
+          value: '6379'
+        - name: REDIS_DB
+          value: '0'
+        - name: REDIS_POOL_SIZE
+          value: '32'
+        - name: REDIS_MIN_IDLE_CONNS
+          value: '2'
+        - name: GOMEMLIMIT
+          value: 650MiB
+        - name: GATEWAY_REQUEST_BODY_MEMORY_BUDGET_BYTES
+          value: '268435456'
+        - name: MONITORING_METRICS_ENABLED
+          value: 'true'
+        - name: MONITORING_OPS_METRICS_ENABLED
+          value: 'true'
+        - name: MONITORING_OPS_SAMPLES_ENABLED
+          value: 'false'
+        - name: MONITORING_METRICS_BIND
+          value: 0.0.0.0:9091
+        - name: AUTO_SETUP
+          value: {{ .Values.bootstrap | quote }}
+        - name: SKIP_SETUP
+          value: {{ not .Values.bootstrap | quote }}
+        - name: PRICING_REMOTE_URL
+          value: http://mock:9000/pricing
+        - name: PRICING_HASH_URL
+          value: http://mock:9000/pricing.sha256
+        - name: SECURITY_URL_ALLOWLIST_ENABLED
+          value: 'false'
+        - name: SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP
+          value: 'true'
+        - name: SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS
+          value: 'true'
+        - name: DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: p2a-app
+              key: DATABASE_PASSWORD
+        - name: TOTP_ENCRYPTION_KEY
+          valueFrom:
+            secretKeyRef:
+              name: p2a-app
+              key: TOTP_ENCRYPTION_KEY
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: p2a-app
+              key: JWT_SECRET
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: p2a-redis
+              key: REDIS_PASSWORD
+        {{- if .Values.bootstrap }}
+        - name: ADMIN_EMAIL
+          value: admin@lab.invalid
+        - name: ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: p2a-admin, key: ADMIN_PASSWORD}
+        {{- end }}
+        startupProbe:
+          httpGet:
+            path: /livez
+            port: 8080
+          periodSeconds: 2
+          timeoutSeconds: 1
+          failureThreshold: 90
+          successThreshold: 1
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: 8080
+          periodSeconds: 10
+          timeoutSeconds: 1
+          failureThreshold: 3
+          successThreshold: 1
+        readinessProbe:
+          httpGet:
+            path: {{ ternary "/api/v1/p2a-intentionally-unready" "/readyz" .Values.probeFailure | quote }}
+            port: 8080
+          periodSeconds: 2
+          timeoutSeconds: 1
+          failureThreshold: 2
+          successThreshold: 1
+        volumeMounts:
+        - name: data
+          mountPath: /app/data
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: app
+      terminationGracePeriodSeconds: 45
+  strategy:
+    type: Recreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app-b
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  type: ClusterIP
+  selector:
+    sub2api.io/phase: 2a
+    app: app-b
+    instance: b
+  ports:
+  - name: main
+    port: 8080
+    targetPort: main
+  - name: metrics
+    port: 9091
+    targetPort: metrics
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: app-b
+  labels:
+    sub2api.io/phase: 2a
+spec:
+  podSelector:
+    matchLabels:
+      app: app-b
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: caddy-b
+    ports:
+    - port: 8080
+      protocol: TCP
+  - from:
+    - podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - port: 9091
+      protocol: TCP
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+  - to:
+    - podSelector:
+        matchLabels:
+          app: pg
+    ports:
+    - port: 5432
+      protocol: TCP
+  - to:
+    - podSelector:
+        matchLabels:
+          app: redis
+    ports:
+    - port: 6379
+      protocol: TCP
+  - to:
+    - podSelector:
+        matchLabels:
+          app: mock
+    ports:
+    - port: 9000
+      protocol: TCP
