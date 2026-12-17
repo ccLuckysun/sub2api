@@ -1,0 +1,15 @@
+[Interface]
+Address = 10.88.0.1/24
+ListenPort = 51820
+MTU = {$WG_MTU}
+PostUp = wg set %i private-key {$US1_WG_PRIVKEY_PLACEHOLDER}
+
+[Peer]
+PublicKey = {$US2_WG_PUBKEY}
+AllowedIPs = 10.88.0.2/32
+Endpoint = {$US2_PUBLIC_IPV4}:51820
+PersistentKeepalive = 25
+
+[Peer]
+PublicKey = {$MAC_WG_PUBKEY}
+AllowedIPs = 10.88.0.3/32

@@ -1,0 +1,72 @@
+{
+    admin unix//run/sub2api-prod-edge/admin.sock
+    persist_config off
+    auto_https disable_redirects
+    servers {
+        protocols h1 h2
+        max_header_size 64KB
+        timeouts {
+            read_header 10s
+            idle 2m
+        }
+    }
+}
+
+https://xiaohust.dpdns.org:443 {
+    bind {$PUBLIC_BIND}
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
+    @private path /readyz* /livez* /health* /metrics* /setup* /api/v1/setup*
+    route {
+        respond @private 404
+        request_body {
+            max_size 256MB
+        }
+        reverse_proxy {$APP_A_UPSTREAM} {$APP_B_UPSTREAM} {
+            lb_policy first
+            lb_retries 0
+            flush_interval -1
+            health_uri /readyz
+            health_interval 1s
+            health_timeout 1s
+            health_status 200
+            health_fails 2
+            health_passes 2
+            header_up -X-Probe-Token
+            header_up -Forwarded
+            header_up -CF-Connecting-IP
+            header_up -True-Client-IP
+            header_up -X-Client-IP
+            header_up Host {http.request.host}
+            header_up X-Real-IP {http.request.remote.host}
+            header_up X-Forwarded-For {http.request.remote.host}
+            header_up X-Forwarded-Host {http.request.host}
+            header_up X-Forwarded-Proto https
+            transport http {
+                versions 1.1
+                keepalive off
+                compression off
+            }
+        }
+    }
+}
+
+https://us1.xiaohust.dpdns.org:443 {
+    bind {$PUBLIC_BIND}
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
+    @probe {
+        method GET
+        path /readyz
+        expression `{http.request.orig_uri} == "/readyz" && {http.request.header.X-Probe-Token} == "{$PROBE_TOKEN}" && "{$PROBE_TOKEN}" != ""`
+    }
+    route {
+        reverse_proxy @probe {$APP_A_UPSTREAM} {
+            lb_retries 0
+            header_up -X-Probe-Token
+        }
+        respond 404
+    }
+}

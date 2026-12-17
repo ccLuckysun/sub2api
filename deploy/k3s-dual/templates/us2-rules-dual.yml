@@ -1,0 +1,28 @@
+groups:
+  - name: sub2api-prod
+    rules:
+      - alert: ProdTargetDown
+        expr: up == 0
+        for: 1m
+      - alert: HostLowMemory
+        expr: node_memory_MemAvailable_bytes{job="host"} < 768 * 1024 * 1024
+        for: 2m
+      - alert: HostLowDisk
+        expr: node_filesystem_avail_bytes{job="host",mountpoint="/"} / node_filesystem_size_bytes{job="host",mountpoint="/"} < 0.15
+        for: 5m
+      - alert: NotificationFailure
+        expr: increase(alertmanager_notifications_failed_total{job="alertmanager"}[5m]) > 0
+      - alert: DatabaseCapacity
+        expr: sum(pg_stat_database_numbackends{job="postgres"}) >= 80 or redis_memory_used_bytes{job="redis"} >= 204 * 1024 * 1024
+        for: 2m
+      - alert: Us1LowMemory
+        expr: node_memory_MemAvailable_bytes{job="us1-host"} < 384 * 1024 * 1024
+        for: 2m
+      - alert: Us1LowDisk
+        expr: node_filesystem_avail_bytes{job="us1-host",mountpoint="/"} / node_filesystem_size_bytes{job="us1-host",mountpoint="/"} < 0.15
+        for: 5m
+      - alert: ProdAppHigh5xxRate
+        expr: |
+          sum by (job) (rate(sub2api_http_requests_total{job=~"prod-app-[ab]",status_code=~"5.."}[5m]))
+          / sum by (job) (rate(sub2api_http_requests_total{job=~"prod-app-[ab]"}[5m])) > 0.01
+        for: 2m

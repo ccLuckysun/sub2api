@@ -1,0 +1,73 @@
+{{- $lock := .Files.Get "release.json" | fromJson }}
+apiVersion: apps/v1
+kind: Deployment
+metadata: {namespace: sub2api-prod, name: prod-app-b}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: prod-app-b}
+  template:
+    metadata:
+      labels: {app: prod-app-b, sub2api.io/phase: prod}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: {sub2api.io/site: us2, kubernetes.io/hostname: us2}
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: prod-app-b
+          image: {{ $lock.app | quote }}
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 384Mi}
+            limits: {memory: 850Mi}
+          env:
+            - {name: MULTI_INSTANCE_ENABLED, value: "true"}
+            - {name: INSTANCE_ID, value: b}
+            - {name: RUN_MODE, value: standard}
+            - {name: AUTO_SETUP, value: "false"}
+            - {name: SKIP_SETUP, value: "true"}
+            - {name: GOMEMLIMIT, value: 650MiB}
+            - {name: GATEWAY_REQUEST_BODY_MEMORY_BUDGET_BYTES, value: "268435456"}
+            - {name: DATABASE_HOST, value: prod-pg}
+            - {name: DATABASE_PORT, value: "5432"}
+            - {name: DATABASE_DBNAME, value: sub2api_prod}
+            - {name: DATABASE_USER, value: sub2api_app}
+            - {name: DATABASE_SSLMODE, value: disable}
+            - {name: DATABASE_MAX_OPEN_CONNS, value: "30"}
+            - {name: DATABASE_MAX_IDLE_CONNS, value: "8"}
+            - {name: REDIS_HOST, value: prod-redis}
+            - {name: REDIS_PORT, value: "6379"}
+            - {name: REDIS_DB, value: "0"}
+            - {name: SECURITY_URL_ALLOWLIST_ENABLED, value: "true"}
+            - {name: SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP, value: "false"}
+            - {name: SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS, value: "false"}
+            - {name: MONITORING_OPS_SAMPLES_ENABLED, value: "false"}
+            - name: DATABASE_PASSWORD
+              valueFrom: {secretKeyRef: {name: prod-db-client, key: DATABASE_PASSWORD}}
+            - name: REDIS_PASSWORD
+              valueFrom: {secretKeyRef: {name: prod-redis, key: REDIS_PASSWORD}}
+            - name: JWT_SECRET
+              valueFrom: {secretKeyRef: {name: prod-identity, key: JWT_SECRET}}
+            - name: TOTP_ENCRYPTION_KEY
+              valueFrom: {secretKeyRef: {name: prod-identity, key: TOTP_ENCRYPTION_KEY}}
+          volumeMounts:
+            - {name: data, mountPath: /app/data}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8080}
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /livez, port: 8080}
+            timeoutSeconds: 2
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: prod-app}

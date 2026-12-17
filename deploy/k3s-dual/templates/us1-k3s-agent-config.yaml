@@ -1,0 +1,6 @@
+server: https://10.88.0.2:6443
+node-name: us1
+node-ip: 10.88.0.1
+flannel-iface: wg0
+node-label: ["sub2api.io/site=us1"]
+token-file: /etc/sub2api-prod/k3s-agent.token

@@ -1,0 +1,25 @@
+{
+    admin unix//run/sub2api-prod-drill/admin.sock
+    persist_config off
+    auto_https off
+}
+
+http://{$WG_BIND}:18444 {
+    bind {$WG_BIND}
+    reverse_proxy {$LOCAL_GATE_UPSTREAM} {$PEER_APP_UPSTREAM} {
+        lb_policy first
+        lb_retries 0
+        flush_interval -1
+        health_uri /readyz
+        health_interval 1s
+        health_timeout 1s
+        health_status 200
+        health_fails 2
+        health_passes 2
+        transport http {
+            versions 1.1
+            keepalive off
+            compression off
+        }
+    }
+}

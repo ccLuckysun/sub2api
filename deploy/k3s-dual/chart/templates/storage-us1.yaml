@@ -1,0 +1,29 @@
+{{- if or (ne .Release.Name "sub2api-dual") (ne .Release.Namespace "sub2api-prod") }}
+{{- fail "expected sub2api-dual in sub2api-prod" }}
+{{- end }}
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: prod-us1-app
+  labels: {sub2api.io/phase: prod}
+spec:
+  capacity: {storage: 2Gi}
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  persistentVolumeReclaimPolicy: Retain
+  local: {path: /srv/sub2api-prod/app}
+  claimRef: {namespace: sub2api-prod, name: prod-app-a}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [us1]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: prod-app-a, namespace: sub2api-prod}
+spec:
+  volumeName: prod-us1-app
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 2Gi}}

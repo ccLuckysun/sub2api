@@ -1,0 +1,36 @@
+{
+  "commit": "175d491b92ea629406038f8db7532ab9328b0e44",
+  "app": "local.invalid/sub2api-prod:175d491b92ea-r1",
+  "appConfigId": "sha256:a9730c4dcce6416c8ecf9ec89959f7027820951a4f71ab4bbfb862477e8e5a3b",
+  "k3s": {
+    "version": "v1.36.7+k3s1",
+    "binarySha256": "4fb5ac92de0e3a374e84120d2b4b593aa70e2b48a15a5f75fe5b609bf056122f",
+    "installSha256": "46177d4c99440b4c0311b67233823a8e8a2fc09693f6c89af1a7161e152fbfad"
+  },
+  "caddy": {
+    "version": "v2.11.9",
+    "binarySha256": "8b2c3f93d85e19ea1b1007d32ccea61cf4cbf9b405a81d1dad7d669ca5d67ac9",
+    "manifest": "sha256:596db590db7b8f7dc7da4acd82e551601dd44fb2a737d492e6d47e2bde33d306",
+    "config": "sha256:e88fb320552ddd4d677170ad512a10671ecb893f56f0d13859c76e5bac7e684f",
+    "cloudflare": "v0.2.4"
+  },
+  "nodeExporter": "prom/node-exporter@sha256:1b4e4438faca4dd7e001dd445d161a4a2091b0fededa84093b3a8dfeae1f1be0",
+  "nodeExporterVersion": "v1.12.1",
+  "pg": "postgres@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5",
+  "redis": "redis@sha256:21090af93f8324db2f0f0f4f38a7c60369d47d917e000c3423d89d2ae2883537",
+  "budgets": {
+    "pgMaxConnections": 100,
+    "appAMaxOpenConns": 25,
+    "appAMaxIdleConns": 5,
+    "appBMaxOpenConns": 30,
+    "appBMaxIdleConns": 8,
+    "pgReservedConns": 45,
+    "appAMemLimitMi": 1024,
+    "appAGoMemLimitMiB": 800,
+    "appBMemLimitMi": 850,
+    "appBGoMemLimitMiB": 650,
+    "requestBodyBudgetBytes": 268435456,
+    "linkMaxBytesPerDirection": 33554432,
+    "linkMaxDurationSec": 900
+  }
+}

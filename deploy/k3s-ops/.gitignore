@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.pem
+*.key
+*.crt
+kubeconfig*
+ssh_config
+private/
+ops/
+runtime/
+state.json
+view.json
+
+# The repository ignores tests globally. Keep only these offline sources.
+!/tests/
+/tests/*
+!/tests/__init__.py
+!/tests/test_foundation.py
+!/tests/test_entrypoints.py
+!/tests/test_compliance.py
+!/tests/test_build_distribute.py
+!/tests/test_release.py

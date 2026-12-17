@@ -1,0 +1,105 @@
+{{- if or (ne .Release.Name "sub2api-dual") (ne .Release.Namespace "sub2api-prod") }}
+{{- fail "expected sub2api-dual in sub2api-prod" }}
+{{- end }}
+{{- $lock := .Files.Get "release.json" | fromJson }}
+apiVersion: apps/v1
+kind: Deployment
+metadata: {namespace: sub2api-prod, name: prod-app-a}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: prod-app-a}
+  template:
+    metadata:
+      labels: {app: prod-app-a, sub2api.io/phase: prod}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: {sub2api.io/site: us1, kubernetes.io/hostname: us1}
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: prod-app-a
+          image: {{ $lock.app | quote }}
+          imagePullPolicy: Never
+          ports:
+            - {name: main, containerPort: 8080}
+            - {name: metrics, containerPort: 9091}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 384Mi}
+            limits: {memory: 1024Mi}
+          env:
+            - {name: MULTI_INSTANCE_ENABLED, value: "true"}
+            - {name: INSTANCE_ID, value: a}
+            - {name: RUN_MODE, value: standard}
+            - {name: AUTO_SETUP, value: "false"}
+            - {name: SKIP_SETUP, value: "true"}
+            - {name: GOMEMLIMIT, value: 800MiB}
+            - {name: GATEWAY_REQUEST_BODY_MEMORY_BUDGET_BYTES, value: "268435456"}
+            - {name: DATABASE_HOST, value: prod-pg}
+            - {name: DATABASE_PORT, value: "5432"}
+            - {name: DATABASE_DBNAME, value: sub2api_prod}
+            - {name: DATABASE_USER, value: sub2api_app}
+            - {name: DATABASE_SSLMODE, value: disable}
+            - {name: DATABASE_MAX_OPEN_CONNS, value: "25"}
+            - {name: DATABASE_MAX_IDLE_CONNS, value: "5"}
+            - {name: REDIS_HOST, value: prod-redis}
+            - {name: REDIS_PORT, value: "6379"}
+            - {name: REDIS_DB, value: "0"}
+            - {name: SECURITY_URL_ALLOWLIST_ENABLED, value: "true"}
+            - {name: SECURITY_URL_ALLOWLIST_ALLOW_INSECURE_HTTP, value: "false"}
+            - {name: SECURITY_URL_ALLOWLIST_ALLOW_PRIVATE_HOSTS, value: "false"}
+            - {name: REDIS_POOL_SIZE, value: "32"}
+            - {name: REDIS_MIN_IDLE_CONNS, value: "2"}
+            - {name: SERVER_PRE_DRAIN_DELAY, value: 2500ms}
+            - {name: SERVER_DRAIN_TIMEOUT, value: 30s}
+            - {name: MONITORING_METRICS_ENABLED, value: "true"}
+            - {name: MONITORING_OPS_METRICS_ENABLED, value: "true"}
+            - {name: MONITORING_METRICS_BIND, value: "0.0.0.0:9091"}
+            - {name: MONITORING_OPS_SAMPLES_ENABLED, value: "true"}
+            - name: DATABASE_PASSWORD
+              valueFrom: {secretKeyRef: {name: prod-db-client, key: DATABASE_PASSWORD}}
+            - name: REDIS_PASSWORD
+              valueFrom: {secretKeyRef: {name: prod-redis, key: REDIS_PASSWORD}}
+            - name: JWT_SECRET
+              valueFrom: {secretKeyRef: {name: prod-identity, key: JWT_SECRET}}
+            - name: TOTP_ENCRYPTION_KEY
+              valueFrom: {secretKeyRef: {name: prod-identity, key: TOTP_ENCRYPTION_KEY}}
+          volumeMounts:
+            - {name: data, mountPath: /app/data}
+          startupProbe:
+            httpGet: {path: /livez, port: 8080}
+            periodSeconds: 2
+            failureThreshold: 90
+          readinessProbe:
+            periodSeconds: 2
+            failureThreshold: 2
+            successThreshold: 1
+            httpGet: {path: /readyz, port: 8080}
+            timeoutSeconds: 2
+          livenessProbe:
+            periodSeconds: 10
+            failureThreshold: 3
+            httpGet: {path: /livez, port: 8080}
+            timeoutSeconds: 2
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: prod-app-a}
+---
+apiVersion: v1
+kind: Service
+metadata: {namespace: sub2api-prod, name: prod-app-a}
+spec:
+  type: ClusterIP
+  selector: {app: prod-app-a, sub2api.io/phase: prod}
+  ports:
+    - {name: main, port: 8080, targetPort: main}
+    - {name: metrics, port: 9091, targetPort: metrics}

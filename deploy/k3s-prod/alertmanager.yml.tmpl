@@ -1,0 +1,19 @@
+route:
+  receiver: prod-oncall
+  group_by: [alertname, instance]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+receivers:
+  - name: prod-oncall
+    email_configs:
+      - to: $recipient
+        from: $sender
+        smarthost: smtp.gmail.com:587
+        auth_username: $sender
+        auth_password_file: /etc/sub2api-prod/smtp.auth
+        require_tls: true
+        tls_config:
+          server_name: smtp.gmail.com
+          insecure_skip_verify: false
+        send_resolved: true

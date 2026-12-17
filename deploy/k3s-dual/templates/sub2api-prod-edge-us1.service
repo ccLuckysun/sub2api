@@ -1,0 +1,26 @@
+[Unit]
+Description=US1 production edge
+Wants=network-online.target
+After=network-online.target k3s-agent.service
+
+[Service]
+DynamicUser=true
+RuntimeDirectory=sub2api-prod-edge
+StateDirectory=sub2api-prod-edge
+RuntimeDirectoryMode=0700
+StateDirectoryMode=0700
+Environment=XDG_DATA_HOME=/var/lib/sub2api-prod-edge XDG_CONFIG_HOME=/var/lib/sub2api-prod-edge
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+UMask=0077
+EnvironmentFile=/etc/sub2api-prod/edge.env
+ExecStart=/usr/local/lib/sub2api-prod/runtime/bin/caddy run --config /etc/sub2api-prod/edge/Caddyfile --adapter caddyfile
+ExecReload=/usr/local/lib/sub2api-prod/runtime/bin/caddy reload --address unix//run/sub2api-prod-edge/admin.sock --config /etc/sub2api-prod/edge/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,104 @@
+{{- if or (ne .Release.Name "sub2api-prod") (ne .Release.Namespace "sub2api-prod") }}
+{{- fail "release and namespace must both be sub2api-prod" }}
+{{- end }}
+{{- $lock := .Files.Get "release.json" | fromJson }}
+apiVersion: v1
+kind: ConfigMap
+metadata: {namespace: sub2api-prod, name: prod-pg-init}
+immutable: true
+data:
+  01-role.sql: |
+    \getenv dbpass DATABASE_PASSWORD
+    CREATE ROLE sub2api_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'dbpass';
+    CREATE DATABASE sub2api_prod OWNER sub2api_app;
+    REVOKE CONNECT ON DATABASE sub2api_prod FROM PUBLIC;
+    GRANT CONNECT ON DATABASE sub2api_prod TO sub2api_app;
+{{- range $name, $port := dict "pg" 5432 "redis" 6379 }}
+---
+apiVersion: v1
+kind: Service
+metadata: {namespace: sub2api-prod, name: prod-{{ $name }}}
+spec:
+  clusterIP: None
+  type: ClusterIP
+  selector: {app: prod-{{ $name }}}
+  ports: [{name: main, port: {{ $port }}, targetPort: main}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {namespace: sub2api-prod, name: prod-{{ $name }}}
+spec:
+  serviceName: prod-{{ $name }}
+  replicas: 1
+  selector:
+    matchLabels: {app: prod-{{ $name }}}
+  template:
+    metadata:
+      labels: {app: prod-{{ $name }}, sub2api.io/phase: prod}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: {sub2api.io/site: us2, kubernetes.io/hostname: us2}
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ ternary 70 999 (eq $name "pg") }}
+        runAsGroup: {{ ternary 70 1000 (eq $name "pg") }}
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: prod-{{ $name }}
+          image: {{ index $lock.base $name | quote }}
+          imagePullPolicy: Never
+          ports: [{name: main, containerPort: {{ $port }}}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: {{ ternary "256Mi" "96Mi" (eq $name "pg") }}}
+            limits: {memory: {{ ternary "640Mi" "320Mi" (eq $name "pg") }}}
+          {{- if eq $name "pg" }}
+          args: [postgres, -c, max_connections=100, -c, shared_buffers=128MB, -c, work_mem=2MB]
+          env:
+            - {name: PGDATA, value: /var/lib/postgresql/18/docker}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: prod-pg, key: POSTGRES_PASSWORD}}
+            - name: DATABASE_PASSWORD
+              valueFrom: {secretKeyRef: {name: prod-db-client, key: DATABASE_PASSWORD}}
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - PGPASSWORD="$DATABASE_PASSWORD" psql -XAtw -h 127.0.0.1 -U sub2api_app -d sub2api_prod -c "SELECT 1" | grep -qx 1
+            timeoutSeconds: 4
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+          {{- else }}
+          command:
+            - sh
+            - -ec
+            - |
+              case "$REDIS_PASSWORD" in ''|*[!a-f0-9]*) exit 1;; esac
+              test "${#REDIS_PASSWORD}" -eq 64
+              exec redis-server - --dir /data --appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction <<CONF
+              requirepass $REDIS_PASSWORD
+              CONF
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom: {secretKeyRef: {name: prod-redis, key: REDIS_PASSWORD}}
+          readinessProbe:
+            exec:
+              command: [sh, -ec, 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli PING | grep -qx PONG']
+            timeoutSeconds: 4
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: prod-{{ $name }}}
+        {{- if eq $name "pg" }}
+        - name: init
+          configMap: {name: prod-pg-init}
+        {{- end }}
+{{- end }}

@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sub2api-prod
+  labels:
+    sub2api.io/phase: prod
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {namespace: sub2api-prod, name: deny-all}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: prod-us2-pg
+  labels: {sub2api.io/phase: prod}
+spec:
+  capacity: {storage: 12Gi}
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  persistentVolumeReclaimPolicy: Retain
+  local: {path: /srv/sub2api-prod/pg}
+  claimRef: {namespace: sub2api-prod, name: prod-pg}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [us2]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: prod-pg, namespace: sub2api-prod}
+spec:
+  volumeName: prod-us2-pg
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 12Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: prod-us2-redis
+  labels: {sub2api.io/phase: prod}
+spec:
+  capacity: {storage: 2Gi}
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  persistentVolumeReclaimPolicy: Retain
+  local: {path: /srv/sub2api-prod/redis}
+  claimRef: {namespace: sub2api-prod, name: prod-redis}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [us2]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: prod-redis, namespace: sub2api-prod}
+spec:
+  volumeName: prod-us2-redis
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 2Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: prod-us2-app
+  labels: {sub2api.io/phase: prod}
+spec:
+  capacity: {storage: 2Gi}
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  persistentVolumeReclaimPolicy: Retain
+  local: {path: /srv/sub2api-prod/app}
+  claimRef: {namespace: sub2api-prod, name: prod-app}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - {key: kubernetes.io/hostname, operator: In, values: [us2]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: prod-app, namespace: sub2api-prod}
+spec:
+  volumeName: prod-us2-app
+  storageClassName: ""
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 2Gi}}

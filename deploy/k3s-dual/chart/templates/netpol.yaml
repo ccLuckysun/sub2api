@@ -1,0 +1,89 @@
+{{- if or (ne .Release.Name "sub2api-dual") (ne .Release.Namespace "sub2api-prod") }}
+{{- fail "expected sub2api-dual in sub2api-prod" }}
+{{- end }}
+{{- $a := .Values.us1EdgeCidrs }}
+{{- $b := .Values.us2EdgeCidrs }}
+{{- if ne (trimSuffix ".0/32" (index $a 1)) (trimSuffix ".1/32" (index $a 2)) }}
+{{- fail "US1 flannel and cni0 must share a PodCIDR" }}
+{{- end }}
+{{- range $name, $port := dict "pg" 5432 "redis" 6379 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {namespace: sub2api-prod, name: dual-{{ $name }}-from-app-a}
+spec:
+  podSelector:
+    matchLabels: {app: prod-{{ $name }}, sub2api.io/phase: prod}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: prod-app-a, sub2api.io/phase: prod}
+      ports: [{protocol: TCP, port: {{ $port }}}]
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {namespace: sub2api-prod, name: dual-app-a}
+spec:
+  podSelector:
+    matchLabels: {app: prod-app-a, sub2api.io/phase: prod}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- range concat $a $b }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports: [{protocol: TCP, port: 8080}]
+    - from:
+        {{- range $b }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports: [{protocol: TCP, port: 9091}]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: TCP, port: 53}, {protocol: UDP, port: 53}]
+    {{- range $name, $port := dict "pg" 5432 "redis" 6379 }}
+    - to:
+        - podSelector:
+            matchLabels: {app: prod-{{ $name }}, sub2api.io/phase: prod}
+      ports: [{protocol: TCP, port: {{ $port }}}]
+    {{- end }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.0.2.0/24
+              - 192.88.99.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports: [{protocol: TCP, port: 443}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {namespace: sub2api-prod, name: dual-app-b-from-us1}
+spec:
+  podSelector:
+    matchLabels: {app: prod-app-b, sub2api.io/phase: prod}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- range $a }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports: [{protocol: TCP, port: 8080}]

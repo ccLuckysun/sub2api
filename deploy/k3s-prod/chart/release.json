@@ -1,0 +1,12 @@
+{
+  "commit": "175d491b92ea629406038f8db7532ab9328b0e44",
+  "app": "local.invalid/sub2api-prod:175d491b92ea-r1",
+  "pnpm": "9.15.9",
+  "base": {
+    "pg": "postgres@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5",
+    "redis": "redis@sha256:21090af93f8324db2f0f0f4f38a7c60369d47d917e000c3423d89d2ae2883537",
+    "nodejs": "node@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4",
+    "golang": "golang@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
+    "alpine": "alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+  }
+}

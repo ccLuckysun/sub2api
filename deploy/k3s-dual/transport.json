@@ -1,0 +1,6 @@
+{
+  "ref": "local.invalid/sub2api-prod:175d491b92ea-r1",
+  "manifest": "sha256:4d232a3a187dfa2eacf566798c48ac2dee21b271df82e0fcd6cfa4f01929b024",
+  "config": "sha256:a9730c4dcce6416c8ecf9ec89959f7027820951a4f71ab4bbfb862477e8e5a3b",
+  "archive": "79a17560c1fd1097ce99c7854d3644fcfe6890aab0c9624ce0da3cf4e5f59f7b"
+}

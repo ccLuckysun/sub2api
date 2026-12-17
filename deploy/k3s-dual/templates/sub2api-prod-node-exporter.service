@@ -1,0 +1,16 @@
+[Unit]
+Description=US1 production node metrics
+Wants=network-online.target
+After=network-online.target wg-quick@wg0.service
+
+[Service]
+DynamicUser=true
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ExecStart=/usr/local/lib/sub2api-prod/runtime/bin/node_exporter --web.listen-address=10.88.0.1:9100
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

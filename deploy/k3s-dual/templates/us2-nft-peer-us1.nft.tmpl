@@ -1,0 +1,8 @@
+# Insert before existing wg0 drops. Keep all existing Mac and HTTPS rules.
+insert rule inet sub2api_2a incoming iifname "wg0" ip saddr 10.88.0.1 ip daddr 10.88.0.2 ct state established,related ct direction reply accept
+insert rule inet sub2api_2a incoming iifname "wg0" ip saddr 10.88.0.1 ip daddr 10.88.0.2 tcp dport 6443 counter accept
+insert rule inet sub2api_2a incoming iifname "wg0" ip saddr 10.88.0.1 ip daddr 10.88.0.2 udp dport 8472 counter accept
+insert rule inet sub2api_2a incoming iifname "wg0" ip saddr 10.88.0.1 ip daddr 10.88.0.2 icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } accept
+insert rule inet sub2api_2a incoming iifname "wg0" ip saddr 10.88.0.1 ip daddr 10.88.0.2 tcp dport 18444 counter accept comment "5.6 only"
+insert rule inet sub2api_2a ingress iifname { "flannel.1", "cni0" } ip saddr 10.42.0.0/16 ip daddr { 10.42.0.0/16, 10.43.0.0/16 } accept
+insert rule inet sub2api_2a ingress iifname "wg0" ip saddr 10.88.0.1 ip daddr { 10.42.0.0/16, 10.43.0.0/16 } ct status dnat accept
