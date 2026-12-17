@@ -29,6 +29,19 @@ CREDENTIAL = "p" * 24
 VIEW = ViewConfig()
 
 
+def nft_table(addr):
+    dest = ".".join(map(str, (10, 43, 0, 7)))
+    return f"""table inet prod20261215t002706z {{
+    chain localout {{
+        type filter hook output priority filter; policy accept;
+        ct original ip daddr {dest} tcp dport 8080 meta skuid != 1001 reject
+        ip daddr {addr} tcp dport 8080 meta skuid != {{ 0, 1001 }} reject with icmp port-unreachable
+        ct original ip daddr {dest} tcp dport 9091 meta skuid != 1002 reject
+        ip daddr {addr} tcp dport 9091 meta skuid != {{ 0, 1002 }} reject with icmp port-unreachable
+    }}
+}}"""
+
+
 def deployment(name):
     return {"metadata": {"name": name, "annotations": {"deployment.kubernetes.io/revision": "5"}},
             "spec": {"replicas": 1, "strategy": {"type": "Recreate"},
@@ -46,8 +59,28 @@ def pod(name, ref=OLD, config=OLD_ID, revision=5):
                                               "image": ref, "imageID": "containerd://" + config}]}}
 
 
+def terminating(old, phase="Running"):
+    return old | {
+        "metadata": old["metadata"] | {"deletionTimestamp": "2026-12-17T08:34:36Z"},
+        "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "False"}],
+                   "containerStatuses": [{"ready": False, "state": {"terminated": {"exitCode": 0}}}]},
+    }
+
+
+def pending(new):
+    return new | {"status": {"phase": "Pending"}}
+
+
+def exited(new, restarts=0):
+    status = new["status"]
+    container = status["containerStatuses"][0] | {
+        "restartCount": restarts, "ready": False, "state": {"terminated": {"exitCode": 1}}}
+    return new | {"status": status | {"conditions": [{"type": "Ready", "status": "False"}],
+                                      "containerStatuses": [container]}}
+
+
 class Cluster(SimulatedNodes):
-    """One simulated cluster. A patch produces old, empty, then replacement snapshots."""
+    """Simulate Recreate snapshots, optionally retaining the stopped Pod during replacement."""
 
     def __init__(self, entry):
         super().__init__(entry)
@@ -56,6 +89,7 @@ class Cluster(SimulatedNodes):
         self.deployments = {name: deployment(name) for name in SITES}
         self.pods = {name: pod(name) for name in (*SITES, "prod-pg-0", "prod-redis-0")}
         self.new_restarts = {}
+        self.retiring_phase = None
         self.patches, self.pending = [], []
         self.failure = None
         self.probes = []
@@ -77,11 +111,22 @@ class Cluster(SimulatedNodes):
             revision + (2 if self.fault_now == "revision" else 1))
         dep["spec"]["template"]["spec"]["containers"][0]["image"] = ref
         old = self.pods.pop(name)
-        self.pending = [[*self.pods.values(), old], list(self.pods.values())]
+        others = list(self.pods.values())
         new = pod(name, ref, OLD_ID if ref == OLD else self.entry["config_id"], revision + 1)
+        if self.retiring_phase:
+            retired = terminating(old, self.retiring_phase)
+            self.pending = [[*others, retired], [*others, retired, pending(new)]]
+            others.append(retired)
+        else:
+            self.pending = [[*others, old], others]
         self.pods[name] = new
         container = new["status"]["containerStatuses"][0]
         container["restartCount"] = self.new_restarts.get(name, 0)
+        if container["restartCount"] == 1:
+            self.pending.append([*others, exited(new)])
+            container["state"] = {"running": {}}
+        if self.retiring_phase:
+            self.pending.append([new, *others])
         fault = self.fault_now
         if fault == "overlap":
             self.pending.insert(0, [*self.pods.values(), old])
@@ -133,9 +178,7 @@ class Cluster(SimulatedNodes):
         if script == "/usr/sbin/nft list table inet prod20261215t002706z":
             self.events.append("nft")
             ip = self.pods[B]["status"]["podIP"]
-            addr = ip + "0" if fault == "nft" else ip
-            return (f"chain other {{\n ip daddr {ip} accept\n}}\n"
-                    f"chain localout {{\n ip daddr {addr} tcp dport 8080 accept\n}}")
+            return nft_table(ip + "0" if fault == "nft" else ip)
         assert "curl -q --noproxy '*' -fsS" in script and "127.0.0.1:19090/api/v1/" in script
         if "/targets" in script:
             data = {"activeTargets": [{"health": "up"}] * 6 + [{"health": "down" if fault == "prom" else "up"}]}
@@ -217,6 +260,18 @@ class ReleaseTests(Offline):
         self.error(ReleaseError, "ROLLBACK_TARGET_UNAVAILABLE", self.engine.rollback, self.layout)
         self.assertEqual(len(self.cluster.patches), 6)
 
+    def test_deploy_and_rollback_during_terminating_pod_gc(self):
+        for phase in ("Running", "Succeeded"):
+            with self.subTest(phase=phase):
+                self.cluster.retiring_phase = phase
+                deployed = self.deploy()
+                restored = self.engine.rollback(self.layout)
+                self.assertEqual((deployed["target"], restored["target"]), (REF, OLD))
+                for report in (deployed, restored):
+                    for key in ("stage1_us1", "stage2_us2"):
+                        stage = report[key]
+                        self.assertEqual((stage["max_pods_seen"], stage["max_running_seen"]), (1, 1))
+
     def test_default_build_and_existing_built_baseline(self):
         old = self.builder.build(self.layout, tag="older")
         for name in SITES:
@@ -259,11 +314,13 @@ class ReleaseTests(Offline):
 
     def test_single_restart_during_network_policy_propagation(self):
         self.cluster.new_restarts = {A: 1, B: 1}
-        report = self.deploy()
-        for key, name in (("stage1_us1", A), ("stage2_us2", B)):
-            self.assertEqual(report[key]["deployment"], name)
-            self.assertEqual(report[key]["restarts"], 1)
-        self.assertTrue(report["stage2_us2"]["acl_refreshed"])
+        deployed = self.deploy()
+        restored = self.engine.rollback(self.layout)
+        for report in (deployed, restored):
+            for key, name in (("stage1_us1", A), ("stage2_us2", B)):
+                self.assertEqual(report[key]["deployment"], name)
+                self.assertEqual(report[key]["restarts"], 1)
+            self.assertTrue(report["stage2_us2"]["acl_refreshed"])
         self.assertTrue(ledger.get_release(self.layout, ref=REF)["deployed_verified"])
 
     def test_excess_restarts_stop_before_stage_gates(self):
@@ -386,6 +443,86 @@ class BoundaryTests(Offline):
         super().setUp()
         ensure_ops_dirs(self.layout)
 
+    def test_first_exit_waits_but_cannot_take_traffic(self):
+        new = exited(pod(A))
+        self.assertIsNone(release._app_status(new, A, OLD))
+        self.error(ReleaseError, "APP_NOT_READY", release._live_app, [new], A, OLD)
+        self.error(ReleaseError, "POD_IMAGE_DRIFT", release._app_status, new, A, REF)
+        new["spec"]["restartPolicy"] = "Always"
+        new["status"]["conditions"][0]["status"] = "True"
+        new["status"]["containerStatuses"][0]["ready"] = True
+        self.error(ReleaseError, "APP_NOT_READY", release._live_app, [new], A, OLD)
+
+    def test_second_exit_fails_before_another_restart(self):
+        new = exited(pod(A), restarts=1)
+        self.error(ReleaseError, "POD_FAILED", release._app_status, new, A, OLD)
+        self.error(ReleaseError, "POD_FAILED", release._live_app, [new], A, OLD)
+
+    def test_first_exit_requires_active_pod_with_always_policy(self):
+        for section, key, value in (
+            ("metadata", "deletionTimestamp", "2026-12-17T08:47:52Z"),
+            ("spec", "restartPolicy", "Never"),
+            ("spec", "restartPolicy", "OnFailure"),
+            ("status", "phase", "Failed"),
+            ("status", "phase", "Succeeded"),
+        ):
+            with self.subTest(key=key, value=value):
+                new = exited(pod(A))
+                new[section][key] = value
+                self.error(ReleaseError, "POD_FAILED", release._app_status, new, A, OLD)
+
+    def test_terminal_waiting_reasons_fail_before_first_restart(self):
+        for reason in ("ErrImageNeverPull", "ErrImagePull", "ImagePullBackOff", "CrashLoopBackOff",
+                       "CreateContainerConfigError", "CreateContainerError", "InvalidImageName"):
+            with self.subTest(reason=reason):
+                new = pod(A)
+                new["status"]["containerStatuses"][0].update(ready=False, state={"waiting": {"reason": reason}})
+                self.error(ReleaseError, "POD_FAILED", release._app_status, new, A, OLD)
+
+    def test_retired_pod_is_never_selected(self):
+        old = terminating(pod(A))
+        new = pod(A, revision=6)
+        self.assertEqual(release._app_pods([old], A), [])
+        self.error(ReleaseError, "APP_NOT_READY", release._live_app, [old], A, OLD)
+        for replacement in (pending(new), new):
+            self.assertEqual(release._app_pods([old, replacement], A), [replacement])
+        self.assertEqual(release._live_app([new, old], A, OLD).uid, new["metadata"]["uid"])
+
+    def test_terminal_phase_can_confirm_retirement_without_container_statuses(self):
+        for phase in ("Succeeded", "Failed"):
+            with self.subTest(phase=phase):
+                old = terminating(pod(A), phase)
+                del old["status"]["containerStatuses"]
+                self.assertEqual(release._app_pods([old], A), [])
+
+    def test_terminating_pod_must_be_confirmed_stopped(self):
+        old = terminating(pod(A))
+        stopped = old["status"]["containerStatuses"][0]
+        running = {"ready": False, "state": {"running": {}}}
+        new = pod(A, revision=6)
+        for change in (
+            {"conditions": [{"type": "Ready", "status": "True"}]},
+            {"containerStatuses": []},
+            {"containerStatuses": [{"ready": False, "state": {"waiting": {}}}]},
+            {"containerStatuses": [running]},
+            {"containerStatuses": [stopped | {"ready": True}]},
+            {"containerStatuses": [stopped, running]},
+            {"containerStatuses": [{"ready": False, "state": {"running": {}, "terminated": {}}}]},
+            {"phase": "Succeeded", "containerStatuses": [running]},
+        ):
+            for replacement in (pending(new), new):
+                with self.subTest(change=change, phase=replacement["status"]["phase"]):
+                    retiring = old | {"status": old["status"] | change}
+                    self.error(ReleaseError, "COEXISTENCE_VIOLATION", release._app_pods, [retiring, replacement], A)
+
+    def test_non_terminating_pods_always_count(self):
+        old, new = pod(A), pod(A, revision=6)
+        stopped = old | {"status": terminating(old, "Succeeded")["status"]}
+        retired = terminating(pod(A, revision=4))
+        for items in ([pending(old), pending(new)], [old, pending(new)], [stopped, new], [retired, old, new]):
+            with self.subTest(phases=[p["status"]["phase"] for p in items]):
+                self.error(ReleaseError, "COEXISTENCE_VIOLATION", release._app_pods, items, A)
+
     def test_token_permissions_encoding_and_length(self):
         path = self.layout.ops_dir / "probe.token"
         self.error(ConfigIsolationError, "PROBE_TOKEN_INVALID", release.load_probe_token, self.layout)
@@ -453,27 +590,70 @@ class BoundaryTests(Offline):
         self.error(ReleaseError, "REVISION_DRIFT", client.patch_deployment, A, REF, "deploy", 4)
         self.assertEqual(conn.request.call_args.args[0], "GET")
 
+    def assert_acl_failed(self, rules, ip="10.42.0.86"):
+        ssh = Mock()
+        ssh.run.side_effect = ["", rules]
+        self.error(ReleaseError, "US2_ACL_REFRESH_FAILED", release.refresh_us2_acl, ssh, ip)
+
+    def test_acl_matches_host_rules_with_comments(self):
+        ip = "10.42.0.86"
+        rules = nft_table(ip).replace("1001", "2345").replace("{ 0, 2345 }", "{ 2345 0 }")
+        rules = rules.replace("port-unreachable", f'port-unreachable comment "}}; ip daddr {ip} drop"')
+        rules = rules.replace("policy accept;", f"policy accept; # policy drop; ip daddr {ip} reject")
+        ssh = Mock()
+        ssh.run.side_effect = ["", rules]
+        release.refresh_us2_acl(ssh, ip)
+
     def test_acl_rejects_bad_ips_and_wrong_rules(self):
         ssh = Mock()
-        for value in ("10.88.0.1", "localhost", "::1", None):
+        for value in ("10.88.0.1", "localhost", "::1", None, 0x0A2A0001):
             self.error(ReleaseError, "US2_ACL_REFRESH_FAILED", release.refresh_us2_acl, ssh, value)
         ssh.run.assert_not_called()
-        ip = "10.42.0.9"
-        for rule in (f"ip daddr != {ip} accept", f"ip daddr {ip} drop", f"comment \"ip daddr {ip} accept\"", f"ip daddr {ip}0 accept"):
-            ssh.run.return_value = f"chain localout {{\n {rule}\n}}\nchain other {{\n ip daddr {ip} accept\n}}"
-            self.error(ReleaseError, "US2_ACL_REFRESH_FAILED", release.refresh_us2_acl, ssh, ip)
+        ip = "10.42.0.86"
+        rules = nft_table(ip)
+        for original, wrong in (
+            (ip, ip + "0"), (ip, "!= " + ip), ("ip daddr " + ip, "ct original ip daddr " + ip),
+            ("tcp dport 8080", "tcp dport 80800"), ("tcp dport 9091", "udp dport 9091"),
+            ("reject with icmp port-unreachable", "accept"), ("reject with icmp port-unreachable", "drop"),
+            ("1002", "1001"), ("{ 0, 1001 }", "{ 0 }"), ("{ 0, 1001 }", "{ 0, -1 }"),
+        ):
+            with self.subTest(wrong=wrong):
+                self.assert_acl_failed(rules.replace(original, wrong))
+
+    def test_acl_requires_both_direct_pod_guards_in_localout(self):
+        ip = "10.42.0.86"
+        rules = nft_table(ip)
+        for port in (8080, 9091):
+            guard = next(line.strip() for line in rules.splitlines() if f"{ip} tcp dport {port}" in line)
+            for replacement in ("", f'comment "{guard}"', f"# {guard}", f"}}\nchain other {{\n{guard}"):
+                with self.subTest(port=port, replacement=replacement):
+                    self.assert_acl_failed(rules.replace(guard, replacement))
+        self.assert_acl_failed(rules.replace("chain localout", "chain localout { policy accept; }\nchain other"))
+
+    def test_acl_requires_localout_policy_accept(self):
+        for policy in ("", "policy drop;", 'comment "policy accept;"', "# policy accept;"):
+            with self.subTest(policy=policy):
+                self.assert_acl_failed(nft_table("10.42.0.86").replace("policy accept;", policy))
+
+    def test_acl_rejects_additional_blocks_even_after_valid_guards(self):
+        ip = "10.42.0.86"
+        for addr in (ip, f"{{ 10.42.0.5, {ip} }}"):
+            for block in ("drop", "tcp dport 9091 reject", "meta skuid != { 1001 } drop",
+                          "tcp dport 8080 meta skuid != { 0, 3000 } reject",
+                          "meta skuid != { 0 } reject", 'reject comment "meta skuid != { 0, 1002 }"'):
+                with self.subTest(addr=addr, block=block):
+                    rules = nft_table(ip).replace("\n    }", f"\n        ip daddr {addr} {block}\n    }}")
+                    self.assert_acl_failed(rules)
 
     def test_acl_inline_set_requires_exact_member_in_localout(self):
         ssh = Mock()
-        rule = "ip daddr { 10.42.0.5, 10.42.0.9 } tcp dport 8080 accept"
-        ssh.run.return_value = f"chain localout {{\n {rule}\n}}"
+        rules = nft_table("{ 10.42.0.5, 10.42.0.9 }").replace(" with icmp port-unreachable", "")
+        ssh.run.return_value = rules
         for ip in ("10.42.0.5", "10.42.0.9"):
             with self.subTest(ip=ip):
                 release.refresh_us2_acl(ssh, ip)
-        self.error(ReleaseError, "US2_ACL_REFRESH_FAILED", release.refresh_us2_acl, ssh, "10.42.0.8")
-        other = rule.replace("10.42.0.9", "10.42.0.90")
-        ssh.run.return_value = f"chain localout {{\n {other}\n}}\nchain other {{\n {rule}\n}}"
-        self.error(ReleaseError, "US2_ACL_REFRESH_FAILED", release.refresh_us2_acl, ssh, "10.42.0.9")
+        self.assert_acl_failed(rules, "10.42.0.8")
+        self.assert_acl_failed(rules.replace("10.42.0.9", "10.42.0.90"), "10.42.0.9")
 
     def test_remote_queries_reject_malformed_output(self):
         ssh = Mock()

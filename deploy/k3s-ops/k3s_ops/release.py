@@ -240,23 +240,61 @@ SQL
         raise ReleaseError("PG_QUERY_FAILED", "PG 只读账本查询失败或结果异常。") from None
 
 
+def _localout_statements(rules: str) -> list[str]:
+    # Remove comments before matching braces or splitting on statement delimiters.
+    rules = re.sub(r'#.*|\bcomment[ \t]+"(?:[^"\\\n]|\\.)*"|\bcomment\b.*', "", rules)
+    chain = re.search(r"\bchain\s+localout\s*\{((?:[^{}]|\{[^{}]*\})*)\}", rules)
+    if not chain:
+        return []
+    return [" ".join(s.split()) for s in re.split(r"[;\n]", chain[1]) if s.strip()]
+
+
+def _service_uids(rule: str) -> set[int]:
+    match = re.search(r"\bmeta skuid != *\{([0-9, ]+)\}", rule)
+    if not match:
+        return set()
+    uids = {int(uid) for uid in match[1].replace(",", " ").split()}
+    return uids - {0} if 0 in uids else set()
+
+
+def _valid_localout_acl(rules: str, pod_ip: str) -> bool:
+    statements = _localout_statements(rules)
+    if [s for s in statements if s.startswith("policy ")] != ["policy accept"]:
+        return False
+
+    guards = {}
+    for rule in statements:
+        dest = re.search(r"\bip daddr (\{[^{}]*\}|[0-9.]+)(?= |$)", rule)
+        if not dest or pod_ip not in dest[1].strip("{}").replace(",", " ").split():
+            continue
+        verdict = re.search(r"\b(drop|reject)\b", rule)
+        if not verdict:
+            continue
+        # Check every block, including ones following both expected guards.
+        conditions = rule[:verdict.start()]
+        uids = _service_uids(conditions)
+        if not uids:
+            return False
+        # Only direct Pod rules count, never ct original (the Service address).
+        port = re.search(r"\btcp dport (8080|9091) ", conditions)
+        if dest.start() == 0 and port and verdict[1] == "reject":
+            # A service UID must be exempt from every reject on its port.
+            guards[port[1]] = guards.get(port[1], uids) & uids
+    edge, prom = guards.get("8080", set()), guards.get("9091", set())
+    return bool(edge and prom) and len(edge | prom) >= 2
+
+
 def refresh_us2_acl(ssh, new_pod_ip: str) -> None:
     try:
         if not isinstance(new_pod_ip, str) or IPv4Address(new_pod_ip) not in IPv4Network("10.42.0.0/16"):
             raise ValueError
         ssh.run("us2", "/usr/bin/python3 -IB /usr/local/lib/sub2api-prod/runtime/host_runtime.py ready prom")
         rules = ssh.run("us2", "/usr/sbin/nft list table inet prod20261215t002706z")
-        # Match one chain, allowing nft's inline address and port sets.
-        chain = re.search(r"(?m)^\s*chain\s+localout\s*\{((?:[^{}]|\{[^{}]*\})*)\}", rules)
-        if chain:
-            for line in chain[1].splitlines():
-                rule = line.partition("comment")[0].partition("#")[0]
-                match = re.search(r"\bip daddr (?:\{([^}]+)\}|([0-9.]+))\s+.*\baccept\b", rule)
-                if match and new_pod_ip in (match[1] or match[2]).replace(",", " ").split():
-                    return
+        if _valid_localout_acl(rules, new_pod_ip):
+            return
     except (ValueError, DistributeError):
         pass
-    raise ReleaseError("US2_ACL_REFRESH_FAILED", "US2 就绪 ACL 未刷新或 localout 未放行新 Pod。")
+    raise ReleaseError("US2_ACL_REFRESH_FAILED", "US2 就绪 ACL 刷新失败或 localout 新 Pod 端口规则异常。")
 
 
 @dataclass(frozen=True)
@@ -267,13 +305,28 @@ class AppPod:
     ip: str | None
 
 
+def _retired_terminating_pod(pod: dict) -> bool:
+    """A stopped Pod can linger in the API while Recreate starts its replacement."""
+    status = pod.get("status", {})
+    if not pod["metadata"].get("deletionTimestamp") or _ready(status):
+        return False
+    statuses = status.get("containerStatuses") or []
+    # Explicit signs of activity take precedence over a conflicting terminal phase.
+    if any(c.get("ready") or "running" in c.get("state", {}) for c in statuses):
+        return False
+    if status.get("phase") in ("Succeeded", "Failed"):
+        return True
+    return bool(statuses) and all("terminated" in c.get("state", {}) for c in statuses)
+
+
 def _app_pods(items, name):
     pods = []
     for pod in items:
         meta = pod["metadata"]
         if (meta.get("labels", {}).get("app") == name or meta["name"] == name
                 or meta["name"].startswith(name + "-")):
-            pods.append(pod)
+            if not _retired_terminating_pod(pod):
+                pods.append(pod)
     _require(len(pods) <= 1, "COEXISTENCE_VIOLATION", f"{name} 出现多个 Pod，已停止后续变更。")
     return pods
 
@@ -297,14 +350,20 @@ def _app_status(pod, name, ref, expected=None):
     state = container.get("state", {})
     reason = state.get("waiting", {}).get("reason")
     _require(reason not in ("ErrImageNeverPull", "ErrImagePull", "ImagePullBackOff", "CrashLoopBackOff",
-                            "CreateContainerConfigError", "CreateContainerError", "InvalidImageName")
-             and "terminated" not in state, "POD_FAILED", f"{name} 镜像或容器启动失败。")
+                            "CreateContainerConfigError", "CreateContainerError", "InvalidImageName"),
+             "POD_FAILED", f"{name} 镜像或容器启动失败。")
+    terminated = "terminated" in state
+    if terminated:
+        # Kubelet can report the first exit before it starts the one permitted restart.
+        _require(restarts == 0 and not meta.get("deletionTimestamp")
+                 and spec.get("restartPolicy", "Always") == "Always",
+                 "POD_FAILED", f"{name} 容器已终止。")
     image_id = container.get("imageID", "")
     config_id = image_id[image_id.rfind("sha256:"):]
     _require(spec["containers"][0]["image"] == ref and container.get("image", ref) == ref
              and (not image_id or (DIGEST.fullmatch(config_id) and expected in (None, config_id))),
              "POD_IMAGE_DRIFT", f"{name} Pod 镜像引用或配置 ID 不匹配。")
-    if (meta.get("deletionTimestamp") or status.get("phase") != "Running" or not _ready(status)
+    if (terminated or meta.get("deletionTimestamp") or status.get("phase") != "Running" or not _ready(status)
             or container.get("ready") is not True or not node):
         return None
     _require(meta["uid"] and config_id, "POD_INVALID", f"{name} 缺少 UID 或配置 ID。")

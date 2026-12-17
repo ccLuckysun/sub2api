@@ -347,12 +347,12 @@ python3 -I -B -m unittest discover -s deploy/k3s-ops/tests -p "test_*.py" -v
 | `STRATEGY_NOT_RECREATE` / `UNEXPECTED_REPLICAS` / `UNSAFE_CONTAINER` | 两端均须为单副本 `Recreate`、单个同名应用容器、本地生产镜像且 `imagePullPolicy: Never`。 |
 | `NODE_SELECTOR_MISMATCH` / `POD_NODE_MISMATCH` | 核对 `sub2api.io/site`、节点选择器及实际调度节点。 |
 | `BASELINE_SPLIT` / `BASELINE_IMAGE_DRIFT` | 两端版本分裂时停止发版，按第 9 节核对回滚目标。同标签 ID 不一致时先查清来源，禁止篡改账本。 |
-| `COEXISTENCE_VIOLATION` | 同一应用出现多个 Pod，含正在终止的旧 Pod。立即停止，查 ReplicaSet 与事件，禁止扩容或并行替换。 |
+| `COEXISTENCE_VIOLATION` | 同一应用有多个 Pod 计入并存检查，含 `Pending` 和尚未确认停止的旧 Pod。仅排除已标记删除且确认停止的 Pod（判定见第 8 节）。立即停止，查 ReplicaSet 与事件，禁止扩容或并行替换。 |
 | `APP_NOT_READY` / `APP_CHANGED` / `PEER_CHANGED` | 查看两端就绪状态、UID 和 Pod IP，确认接管端稳定，暂停其他变更。 |
 | `POD_INVALID` / `POD_IMAGE_DRIFT` | 检查 Pod UID、镜像引用及运行时配置 ID，与目标及 CRI 对照。 |
-| `POD_FAILED` / `POD_TIMEOUT` / `POD_RESTART_EXCEEDED` | 查 Events、容器日志、镜像与探针。新 Pod 等待窗口为 120 秒，应用重启超过 1 次即拦截。 |
+| `POD_FAILED` / `POD_TIMEOUT` / `POD_RESTART_EXCEEDED` | 查 Events、容器日志、镜像与探针。新 Pod 等待窗口为 120 秒，应用最多重启 1 次。重启后再次退出即拦截，无需等到第 2 次重启。 |
 | `US1_MEMORY_LOW` | 核对 US1 可用内存采样和余量，缺样同样拦截，禁止调低阈值绕过。 |
-| `US2_ACL_REFRESH_FAILED` | 核对新 Pod IP、宿主机刷新结果和 `localout` 放行项，不清空防火墙或放宽网段。 |
+| `US2_ACL_REFRESH_FAILED` | 核对宿主机刷新结果、`localout` 的 `policy accept` 和新 Pod 两个端口的 UID 例外，排查额外的 `drop` 或 `reject` 规则。不要清空防火墙或放宽网段。 |
 | `DATA_POD_MISSING` / `DATA_POD_UNHEALTHY` / `DATA_POD_CHANGED` | 只读检查 PG、Redis 的唯一性、Ready、UID 和重启增量，出现变化立即止损。 |
 | `PG_QUERY_FAILED` / `PG_BILLING_DELTA` / `PG_CONNECTIONS` | 核对只读查询、两表行数及客户端连接数，账差非零或连接数达到 55 即停，禁止改库平账。 |
 | `PROM_QUERY_FAILED` / `PROM_TARGETS_DOWN` | 在 US2 检查监控查询与 Targets。基线必须立即满足 7/7，替换后允许最多 45 秒等待靶点恢复。 |
@@ -404,12 +404,18 @@ deploy/k3s-ops/k3s-ops deploy --skip-build --tag demo-r2 --wg-relay
 
 **变更前**核对探针凭据、集群身份、双端 SSH 和目标 CRI 镜像。两份 Deployment 必须为单副本 `Recreate`、站点选择器正确、单容器且禁止拉取。确认两端应用已 Ready，发版要求当前引用和配置 ID 一致。记录 PG、Redis 的 UID 与各容器重启计数，执行下表的只读计费和监控检查。通过后登记一致的线上基线，首次发现的版本记为 `observed_baseline`。
 
-**每次替换**只 PATCH 对应应用的 Pod 模板镜像和发布注解。等待旧 Pod 消失、新 UID 的 Pod 在指定节点 Running 且 Ready。核对镜像引用、配置 ID 与目标一致，Deployment 修订号恰好加一。任一工作负载每次采样最多一个 Pod，应用容器须满足 `restartCount <= 1`。期间持续复核接管端的 UID、镜像和就绪状态，以及 PG、Redis 的 UID 不变、零新增重启。
+**每次替换**只 PATCH 对应应用的 Pod 模板镜像和发布注解。等待旧 Pod 停止、新 UID 的 Pod 在指定节点 Running 且 Ready。核对镜像引用、配置 ID 与目标一致，Deployment 修订号恰好加一。应用容器须满足 `restartCount <= 1`。期间持续复核接管端的 UID、镜像和就绪状态，以及 PG、Redis 的 UID 不变、零新增重启。
+
+**首次重启**期间，若新 Pod 未标记删除、未进入 `Failed` 或 `Succeeded` 阶段且重启策略为 `Always`（默认），应用容器首次退出（`terminated` 且 `restartCount == 0`）时会继续等待 kubelet 重启。此时 Pod 仍未就绪，不能接管流量。
+
+**并存检查**每次采样每个应用最多计入一个 Pod。旧 Pod 对象可能在容器停止后短暂保留。仅当它有 `deletionTimestamp`、Pod 未就绪，且没有容器报告就绪或运行中时，才按以下任一条件确认停止并从计数中排除：Pod 阶段为 `Succeeded` 或 `Failed`，或 `containerStatuses` 非空且所有容器的当前状态均为 `terminated`。
 
 | 顺序 | 接管与操作 | 通过条件 |
 | --- | --- | --- |
 | Stage 1 · US1 | US2 接管，先替换 `prod-app-a` | `us1.xiaohust.dpdns.org/readyz` 返回 HTTPS 200，US1 可用内存达到配置阈值（默认 ≥ 384 MiB），Prometheus `7/7 up=1`，告警及通知检查通过，PG/Redis 保持基线。全部通过才可进入 Stage 2 |
-| Stage 2 · US2 | US1 跨 WG 接管，再替换 `prod-app-b` | 新 Pod Ready 后在 US2 执行 `host_runtime.py ready prom`，用 `nft` 确认 `localout` 的 accept 规则包含新 Pod IP。随后要求 `us2.xiaohust.dpdns.org/readyz` 返回 HTTPS 200，再查 US1 同样为 200，复核 PG/Redis、计费、连接数、内存和全部监控指标 |
+| Stage 2 · US2 | US1 跨 WG 接管，再替换 `prod-app-b` | 新 Pod Ready 后在 US2 执行 `host_runtime.py ready prom`，用 `nft` 核验 `localout` 的默认策略和新 Pod 的端口规则。随后要求 `us2.xiaohust.dpdns.org/readyz` 返回 HTTPS 200，再查 US1 同样为 200，复核 PG/Redis、计费、连接数、内存和全部监控指标 |
+
+**US2 ACL** 要求 `localout` 声明 `policy accept`。TCP 8080 和 9091 各需一条直接匹配新 Pod IP 的 `meta skuid != { 0, <服务 UID> } reject` 规则，保留 root 和各自服务的访问权限。Pod IP 可单独出现，也可作为内联集合的精确成员。`ct original ip daddr` 匹配的服务地址不能替代 Pod 规则。
 
 | 检查时点 | 判定标准 |
 | --- | --- |
