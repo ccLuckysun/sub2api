@@ -533,6 +533,7 @@ const RING_GRADIENTS = [
   { from: '#F59E0B', to: '#FCD34D' },
 ]
 
+let unmounted = false
 const ringAnimated = ref(false)
 const displayPcts = ref<number[]>([])
 
@@ -554,10 +555,34 @@ function getRingOffset(ring: RingItem): number {
 }
 
 function triggerRingAnimation(items: RingItem[]) {
-  // Show the actual values immediately; appearance motion settings only affect
-  // the optional CSS entrance, never the accuracy/timing of displayed usage.
-  ringAnimated.value = true
-  displayPcts.value = items.map(item => item.isBalance ? 0 : Math.round(item.pct))
+  ringAnimated.value = false
+  displayPcts.value = items.map(() => 0)
+
+  nextTick(() => {
+    if (unmounted) return
+    requestAnimationFrame(() => {
+      if (unmounted) return
+      setTimeout(() => {
+        if (unmounted) return
+        ringAnimated.value = true
+
+        // Animate percentage numbers
+        const duration = 1000
+        const startTime = performance.now()
+        const targets = items.map(item => item.isBalance ? 0 : item.pct)
+
+        function tick() {
+          if (unmounted) return
+          const elapsed = performance.now() - startTime
+          const p = Math.min(elapsed / duration, 1)
+          const ease = 1 - Math.pow(1 - p, 3)
+          displayPcts.value = targets.map(target => Math.round(ease * target))
+          if (p < 1) requestAnimationFrame(tick)
+        }
+        requestAnimationFrame(tick)
+      }, 50)
+    })
+  })
 }
 
 // ==================== Computed Data ====================
@@ -873,7 +898,7 @@ async function queryKey() {
 
     // Trigger ring animations after DOM update
     nextTick(() => {
-      triggerRingAnimation(ringItems.value)
+      if (!unmounted) triggerRingAnimation(ringItems.value)
     })
 
     appStore.showSuccess(t('keyUsage.querySuccess'))
@@ -908,6 +933,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  unmounted = true
   if (resetTimer) clearInterval(resetTimer)
 })
 </script>
