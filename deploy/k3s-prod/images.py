@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+import re
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -35,6 +36,12 @@ def check(ok, message):
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def version_from_source():
+    version = (ROOT / "backend/cmd/server/VERSION").read_text().strip().removeprefix("v")
+    check(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "invalid application version")
+    return version
 
 
 def build():
@@ -68,11 +75,8 @@ def build():
             )
         )
         base = LOCK["base"]
-        version = (
-            (ctx / "backend/cmd/server/VERSION").read_text().strip()
-            + "-prod."
-            + REF.split(":")[1]
-        )
+        version = (ctx / "backend/cmd/server/VERSION").read_text().strip().removeprefix("v")
+        check(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "invalid application version")
         args = {
             "NODE_IMAGE": base["nodejs"],
             "GOLANG_IMAGE": base["golang"],
@@ -169,7 +173,7 @@ def pack(dest):
         stderr=subprocess.STDOUT,
     )
     check(
-        LOCK["commit"] in result and "-prod." + REF.split(":")[1] in result,
+        LOCK["commit"] in result and version_from_source() in result,
         "wrong binary",
     )
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)

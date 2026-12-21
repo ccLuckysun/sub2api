@@ -2,17 +2,25 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/google/uuid"
 	"github.com/robfig/cron/v3"
 )
 
 const (
 	scheduledTestDefaultMaxWorkers = 10
 	scheduledTestClaimTimeout      = 5 * time.Second
+)
+
+const (
+	scheduledTestRunnerLeaderLockKey = "scheduled_test:runner"
+	// Bounded above runDuePlans' 5-minute context so a crashed holder expires cleanly.
+	scheduledTestRunnerLeaderLockTTL = 6 * time.Minute
 )
 
 // ScheduledTestRunnerService periodically scans due test plans and executes them.
@@ -22,6 +30,10 @@ type ScheduledTestRunnerService struct {
 	accountTestSvc *AccountTestService
 	rateLimitSvc   *RateLimitService
 	cfg            *config.Config
+
+	lockCache  LeaderLockCache
+	db         *sql.DB
+	instanceID string
 
 	cron      *cron.Cron
 	cancel    context.CancelFunc
@@ -43,7 +55,18 @@ func NewScheduledTestRunnerService(
 		accountTestSvc: accountTestSvc,
 		rateLimitSvc:   rateLimitSvc,
 		cfg:            cfg,
+		instanceID:     uuid.NewString(),
 	}
+}
+
+// SetLeaderLock injects cross-instance mutual exclusion so blue/green workers
+// or multi-replica deployments never execute the same due test plan twice.
+func (s *ScheduledTestRunnerService) SetLeaderLock(lockCache LeaderLockCache, db *sql.DB) {
+	if s == nil {
+		return
+	}
+	s.lockCache = lockCache
+	s.db = db
 }
 
 // Start begins the cron ticker (every minute).
@@ -82,7 +105,9 @@ func (s *ScheduledTestRunnerService) Stop() {
 	s.stopOnce.Do(func() {
 		if s.cron != nil {
 			ctx := s.cron.Stop()
-			s.cancel()
+			if s.cancel != nil {
+				s.cancel()
+			}
 			select {
 			case <-ctx.Done():
 			case <-time.After(3 * time.Second):
@@ -99,6 +124,22 @@ func (s *ScheduledTestRunnerService) runScheduled(parent context.Context) {
 		return
 	case <-time.After(10 * time.Second):
 	}
+	s.runDuePlansContext(parent)
+}
+
+func (s *ScheduledTestRunnerService) runDuePlans() {
+	s.runDuePlansContext(context.Background())
+}
+
+func (s *ScheduledTestRunnerService) runDuePlansContext(parent context.Context) {
+	lockCtx, lockCancel := context.WithTimeout(parent, 2*time.Second)
+	release, ok := tryAcquireSingletonLeaderLock(lockCtx, s.lockCache, s.db, scheduledTestRunnerLeaderLockKey, s.instanceID, scheduledTestRunnerLeaderLockTTL)
+	lockCancel()
+	if !ok {
+		return
+	}
+	defer release()
+
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 

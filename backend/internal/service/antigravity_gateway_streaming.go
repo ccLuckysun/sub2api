@@ -146,6 +146,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
+	var counters geminiUsageCounters
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	contentToken := newForwardContentToken(nil, c)
@@ -283,7 +284,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 				}
 
 				// 解析 usage
-				if u := extractGeminiUsage(inner); u != nil {
+				if u := counters.observe(inner); u != nil {
 					usage = u
 				}
 				var parsed map[string]any
@@ -373,6 +374,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
 
+	var counters geminiUsageCounters
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	var last map[string]any
@@ -484,7 +486,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 			last = parsed
 
 			// 提取 usage
-			if u := extractGeminiUsage(inner); u != nil {
+			if u := counters.observe(inner); u != nil {
 				usage = u
 			}
 
@@ -673,6 +675,7 @@ func (s *AntigravityGatewayService) WriteMappedClaudeError(c *gin.Context, accou
 
 func (s *AntigravityGatewayService) writeMappedClaudeError(c *gin.Context, account *Account, upstreamStatus int, upstreamRequestID string, body []byte) error {
 	MarkResponseCommitted(c)
+	MarkClaudeSafeguardError(c, claudeAccountPlatform(account), upstreamStatus, body, nil)
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 	logBody, maxBytes := s.getLogConfig()
@@ -999,6 +1002,9 @@ func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Cont
 
 		return nil, s.writeClaudeError(c, http.StatusBadGateway, errType, errMsg)
 	}
+	if strings.Contains(strings.ToLower(originalModel), "claude") {
+		MarkClaudeRefusalPayload(c, PlatformAntigravity, claudeResp, streamRes.usage)
+	}
 	c.Data(http.StatusOK, "application/json", claudeResp)
 	return streamRes, nil
 }
@@ -1164,8 +1170,17 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 			if !ok {
 				// 上游完成，发送结束事件
 				finalEvents, agUsage := processor.Finish()
+				convertedFinalUsage := convertUsage(agUsage)
 				if len(finalEvents) > 0 {
 					contentToken.anthropicSSE(finalEvents)
+					if strings.Contains(strings.ToLower(originalModel), "claude") {
+						for _, line := range strings.Split(string(finalEvents), "\n") {
+							if data, ok := extractAnthropicSSEDataLine(line); ok {
+								MarkClaudeRefusalPayload(c, PlatformAntigravity, []byte(strings.TrimSpace(data)), convertedFinalUsage)
+							}
+						}
+					}
+
 					cw.Write(finalEvents)
 				} else if !processor.MessageStartSent() && !cw.Disconnected() {
 					// 整个流未收到任何可解析的上游数据（全部 SSE 行均无法被 JSON 解析），
@@ -1240,20 +1255,11 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 }
 
 func (s *AntigravityGatewayService) extractImageInputSize(body []byte) string {
-	var req antigravity.GeminiRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		return ""
-	}
-
-	if req.GenerationConfig != nil && req.GenerationConfig.ImageConfig != nil {
-		return strings.TrimSpace(req.GenerationConfig.ImageConfig.ImageSize)
-	}
-
-	return ""
+	return extractGeminiImageInputSize(body)
 }
 
 // isImageGenerationModel 判断模型是否为图片生成模型
-// 支持的模型：gemini-3.1-flash-image, gemini-3.1-flash-lite-image, gemini-3-pro-image, gemini-2.5-flash-image 等
+// 支持的模型：gemini-3.1-flash-image, gemini-3.1-flash-lite-image, gemini-3-pro-image, gemini-2.5-flash-image, gemini-nano-banana-3 等
 func isImageGenerationModel(model string) bool {
 	modelLower := strings.ToLower(model)
 	// 移除 models/ 前缀
@@ -1270,5 +1276,7 @@ func isImageGenerationModel(model string) bool {
 		strings.HasPrefix(modelLower, "gemini-3-pro-image-") ||
 		modelLower == "gemini-2.5-flash-image" ||
 		modelLower == "gemini-2.5-flash-image-preview" ||
-		strings.HasPrefix(modelLower, "gemini-2.5-flash-image-")
+		strings.HasPrefix(modelLower, "gemini-2.5-flash-image-") ||
+		modelLower == "gemini-nano-banana-3" ||
+		strings.HasPrefix(modelLower, "gemini-nano-banana-3-")
 }

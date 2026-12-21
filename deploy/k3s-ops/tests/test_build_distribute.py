@@ -150,7 +150,7 @@ class BuildTests(Offline):
     def test_clean_archive_version_and_permissions(self):
         with patch.dict(os.environ, {"HTTPS_PROXY": "ignored", "DOCKER_HOST": "ignored"}):
             result = self.builder.build(self.layout)
-        self.assertEqual(result["app_version"], "0.2.28-prod." + TAG)
+        self.assertEqual(result["app_version"], "0.2.28")
         self.assertEqual(result["ref"], REF)
         self.assertFalse(result["dirty"])
         self.assertFalse(result["deployed_verified"])

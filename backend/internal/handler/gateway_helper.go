@@ -218,6 +218,23 @@ func (h *ConcurrencyHelper) acquireAccountSlotWithWaitPlan(c *gin.Context, accou
 
 // TryAcquireUserSlot 尝试立即获取用户并发槽位。
 // 返回值: (releaseFunc, acquired, error)
+// IncrementAccountWaitCount reserves one bounded account wait-queue slot.
+// The underlying service fails open when Redis is unavailable.
+func (h *ConcurrencyHelper) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+	if h == nil || h.concurrencyService == nil {
+		return true, nil
+	}
+	return h.concurrencyService.IncrementAccountWaitCount(ctx, accountID, maxWait)
+}
+
+// DecrementAccountWaitCount releases a previously reserved account wait slot.
+func (h *ConcurrencyHelper) DecrementAccountWaitCount(ctx context.Context, accountID int64) {
+	if h == nil || h.concurrencyService == nil {
+		return
+	}
+	h.concurrencyService.DecrementAccountWaitCount(ctx, accountID)
+}
+
 func (h *ConcurrencyHelper) TryAcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int) (func(), bool, error) {
 	result, err := h.concurrencyService.AcquireUserSlot(ctx, userID, maxConcurrency)
 	if err != nil {

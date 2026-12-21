@@ -10,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/lifecycle"
+	"github.com/Wei-Shaw/sub2api/internal/server/drain"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/server/routes"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -25,6 +26,9 @@ const frameSrcRefreshTimeout = 5 * time.Second
 // pre-drain interval only readiness changes, allowing the proxy to converge.
 func lifecycleMiddleware(state *lifecycle.State) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// Attach state before the health handlers run so /readyz can perform the
+		// dependency probe while still bypassing admission rejection.
+		c.Request = c.Request.WithContext(lifecycle.WithState(c.Request.Context(), state))
 		switch c.Request.URL.Path {
 		case "/health", "/livez", "/readyz":
 		default:
@@ -33,7 +37,6 @@ func lifecycleMiddleware(state *lifecycle.State) gin.HandlerFunc {
 				return
 			}
 		}
-		c.Request = c.Request.WithContext(lifecycle.WithState(c.Request.Context(), state))
 		c.Next()
 	}
 }
@@ -75,6 +78,9 @@ func SetupRouter(
 	refreshFrameOrigins() // 启动时初始化
 
 	// 应用中间件
+	// Track gateway WebSockets separately so process-level blue-green drains can wait
+	// for hijacked sessions in addition to the lifecycle registry.
+	r.Use(drain.TrackWebSocketSessions())
 	r.Use(middleware2.RequestLogger())
 	// 将客户端 IP + UA 注入 request context，供 token 签发/会话绑定/审计日志统一读取。
 	// 解析模式按请求快照：兼容开关开启时信任原始转发头，关闭时使用 server.trusted_proxies。

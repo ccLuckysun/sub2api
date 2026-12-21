@@ -70,6 +70,8 @@ COPY --from=frontend-builder /app/backend/internal/web/dist ./internal/web/dist
 # Build the binary (BuildType=release for CI builds, embed frontend)
 # Version precedence: build arg VERSION > exact git tag > cmd/server/VERSION
 RUN VERSION_VALUE="${VERSION}" && \
+    if ! printf '%s' "${VERSION_VALUE}" | grep -Eq '^v?[0-9]+\\.[0-9]+\\.[0-9]+$'; then VERSION_VALUE=""; fi && \
+    VERSION_VALUE="${VERSION_VALUE#v}" && \
     if [ -z "${VERSION_VALUE}" ]; then VERSION_VALUE="$(./scripts/resolve-version.sh)"; fi && \
     DATE_VALUE="${DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" && \
     CGO_ENABLED=0 GOOS=linux go build \

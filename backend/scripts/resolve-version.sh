@@ -14,10 +14,18 @@ if command -v git >/dev/null 2>&1; then
     git -C "$REPO_DIR" describe --tags --exact-match --match '[0-9]*' 2>/dev/null || \
     true
   )"
-  if [ -n "$TAG" ]; then
+  # Only an exact vX.Y.Z tag is a release version. Channel, environment and
+  # commit suffixes such as v0.2.29-prod must not leak into the binary.
+  if [ -n "$TAG" ] && printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
     printf '%s\n' "${TAG#v}"
     exit 0
   fi
 fi
 
-printf '%s\n' "$(tr -d '\r\n' < "$VERSION_FILE")"
+VERSION_VALUE="$(tr -d '\r\n' < "$VERSION_FILE")"
+VERSION_VALUE="${VERSION_VALUE#v}"
+if ! printf '%s' "$VERSION_VALUE" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo "invalid release version in $VERSION_FILE" >&2
+  exit 1
+fi
+printf '%s\n' "$VERSION_VALUE"

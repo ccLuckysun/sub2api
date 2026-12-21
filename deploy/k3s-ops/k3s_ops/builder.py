@@ -222,7 +222,7 @@ class ImageBuilder:
         if not all(re.fullmatch(r"[a-z0-9_-]+@sha256:[0-9a-f]{64}", value) for value in images.values()):
             raise BuildError("PIN_INVALID", "基础镜像缺少锁定摘要。")
         return {**images, "GOPROXY": "https://proxy.golang.org,direct", "GOSUMDB": "sum.golang.org",
-                "COMMIT": commit, "VERSION": f"{version}-prod.{tag}"}
+                "COMMIT": commit, "VERSION": version}
 
     def build(self, layout: OpsLayout, *, tag: str | None = None, allow_dirty: bool = False,
               dry_run: bool = False) -> dict:

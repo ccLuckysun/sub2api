@@ -381,7 +381,7 @@ deploy/k3s-ops/k3s-ops deploy
 1. 检查 Git HEAD 和 `git status --porcelain`。全仓有未提交改动或未跟踪文件都会阻断。优先提交，确需带改动构建时，先核对范围，再对 `build` 或执行构建的 `deploy` 显式传入 `--allow-dirty`。构建输入干净时取 HEAD 快照，输入有改动时取限定源码范围的工作树文件，排除被忽略的未跟踪文件。
 2. 自动标签为提交号前 12 位加 `-r1` 起的可用序号，工作区有改动时追加 `-dirty`。也可用 `--tag <TAG>` 指定新标签，只填标签部分。长度 2–64，首位为小写字母或数字，其余可含小写字母、数字、点、下划线和短横线，禁止 `..` 和环境标记 `2a`。不要复用旧标签。自定义标签也会在账本记录 `dirty` 状态。
 3. 只读使用 `deploy/k3s-prod/chart/release.json` 锁定的 Node.js、Go、Alpine、PostgreSQL 基础镜像摘要和 pnpm 版本。用 Docker Desktop 的 `desktop-linux` 构建器执行 `docker buildx build --platform linux/amd64 --load`。应用镜像只命名为 `local.invalid/sub2api-prod:<tag>`，不向公网仓库推送，也不从公网仓库拉取应用镜像。构建前应备齐锁定的基础镜像与依赖，构建步骤本身可能需要网络。
-4. 本地以 `--network=none --pull=never` 运行镜像内二进制的 `--version`，分别核对 `<VERSION>-prod.<tag>` 和独立的完整或前 12 位提交号。再用 `docker save` 导出 `app.tar`，检查单一引用、OCI 索引、平台、清单、配置和各层摘要。Docker 镜像 ID 须与清单或配置摘要一致。
+4. 本地以 `--network=none --pull=never` 运行镜像内二进制的 `--version`，核对干净的 `vX.Y.Z` 应用版本和独立的完整或前 12 位提交号。再用 `docker save` 导出 `app.tar`，检查单一引用、OCI 索引、平台、清单、配置和各层摘要。Docker 镜像 ID 须与清单或配置摘要一致。
 5. `app.sha256` 对应整个归档的 SHA-256，`app.manifest` 对应 OCI 清单摘要，`app.id` 对应 **CRI 配置 ID**。分发前从归档重新计算并核对这三个文件、目录内的 `manifest.json` 和账本。任何不一致都停止。
 
 ### 可选的分步交付
