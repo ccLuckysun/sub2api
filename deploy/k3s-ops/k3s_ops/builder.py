@@ -269,7 +269,7 @@ class ImageBuilder:
             version = args["VERSION"]
             # The generated version itself includes the short SHA. Require
             # independent evidence for the binary's embedded commit.
-            version_pattern = rf"(?<![\w.+-]){re.escape(version)}(?![\w.+-])"
+            version_pattern = rf"(?<![\w.+-])v?{re.escape(version)}(?![\w.+-])"
             commit_pattern = rf"\b(?:{commit}|{commit[:12]})\b"
             if not re.search(version_pattern, output) or not re.search(
                     commit_pattern, re.sub(version_pattern, "", output)):
