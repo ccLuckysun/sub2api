@@ -45,7 +45,6 @@ def _validate(entry):
     _require(valid_tag(tag) and entry["ref"] == f"{LOCAL_REPO}:{tag}"
              and entry["source"] in ("built", "observed_baseline")
              and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]*", entry["app_version"])
-             and "-prod." not in entry["app_version"]
              and type(entry["dirty"]) is bool
              and DIGEST.fullmatch(entry["config_id"])
              and type(entry["size_bytes"]) is int and entry["size_bytes"] >= (0 if observed else 1)
