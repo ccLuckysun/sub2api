@@ -710,7 +710,6 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			}
 
 			line := ev.line
-			terminalData := false
 			if line == "" {
 				if currentEventIsError {
 					if failoverErr := finalizeInBandError(true); failoverErr != nil {
@@ -782,8 +781,8 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				if MarkClaudeRefusalPayload(c, claudeAccountPlatform(account), []byte(trimmed), usage) {
 					UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
 				}
-				if anthropicStreamEventIsTerminal("", trimmed) {
-					terminalData = true
+				terminalData := anthropicStreamEventIsTerminal("", trimmed)
+				if terminalData {
 					sawTerminalEvent = true
 				}
 				contentToken.anthropicData(trimmed)
@@ -803,6 +802,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 				pendingEventLines = pendingEventLines[:0]
 				writeLineToClient(line)
+				if terminalData && !clientDisconnected {
+					markForwardResponseComplete(ctx, c, resp.Body)
+				}
 				inPartialEvent = true
 				continue
 			}
@@ -828,10 +830,6 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 
 			writeLineToClient(line)
 			inPartialEvent = true
-
-			if terminalData && !clientDisconnected {
-				markForwardResponseComplete(ctx, c, resp.Body)
-			}
 
 		case <-intervalCh:
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
