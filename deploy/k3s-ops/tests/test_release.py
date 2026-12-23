@@ -690,6 +690,7 @@ class BoundaryTests(Offline):
         ports[14466] = "other pid=99"
         self.assertFalse(clean())
 
+    @patch.object(sys, "platform", "darwin")
     def test_releases_verify_detects_archive_drift(self):
         self.builder.build(self.layout)
         release._record_baseline(self.layout, OLD, OLD_ID)
@@ -737,6 +738,7 @@ class CommandTests(unittest.TestCase):
                 plan = getattr(release.ReleaseOrchestrator(), method)(None, dry_run=True)
                 self.assertEqual(plan["action"], method)
 
+    @patch.object(sys, "platform", "darwin")
     def test_mocked_commands_redaction_and_exit_codes(self):
         layout = self.enterContext(patch.object(cli, "OpsLayout")).return_value
         builder = self.enterContext(patch.object(cli, "ImageBuilder")).return_value

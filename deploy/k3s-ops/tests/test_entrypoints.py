@@ -473,14 +473,19 @@ class AuditTests(Offline):
 class CommandTests(Offline):
     def setUp(self):
         super().setUp()
+        # Exercise the Mac operator commands on every CI host.
+        self.enterContext(patch.object(sys, "platform", "darwin"))
         prev = os.umask(0o077)
         self.addCleanup(os.umask, prev)
 
+    @patch.object(sys, "platform", "linux")
     def test_all_rehearsals_no_production_reads(self):
         with patch.object(OpsLayout, "read", side_effect=AssertionError), \
                 patch.object(_process, "_query", side_effect=AssertionError), \
                 patch.object(subprocess, "run", side_effect=AssertionError), \
                 patch.object(socket, "create_connection", side_effect=AssertionError):
+            code, result = self.invoke("status")
+            self.assertEqual((code, result["error"]), (2, "MAC_ONLY"))
             for words in (["up", "--with-monitoring"], ["up", "--no-headlamp"],
                           ["headlamp", "--headless"], ["k9s", "-A", "--write", "-c", "pods"],
                           ["forward", "--target", "alertmanager"], ["forward", "--stop"],
