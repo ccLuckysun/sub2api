@@ -32,6 +32,7 @@ jobs:
 
   frontend-security:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - name: Set up pnpm
@@ -50,17 +51,32 @@ jobs:
       - name: Run pnpm audit
         working-directory: frontend
         run: |
-          # Findings cause a non-zero exit. Still require a valid audit report.
-          pnpm audit --prod --audit-level=high --json > audit.json || true
-          jq -e '(.advisories // .vulnerabilities) | type == "object"' audit.json
+          rc=0
+          pnpm audit --prod --audit-level=high --json > audit.json || rc=$?
+          # Exit 1 is also used for registry failures. Require actual findings in that case.
+          if (( rc > 1 )) || ! jq -es --argjson rc "$rc" '
+            length == 1 and (.[0] | (.error == null) and
+              ((.advisories // .vulnerabilities) | type == "object" and
+                ($rc == 0 or any(.[]; .severity == "high" or .severity == "critical"))))
+          ' audit.json >/dev/null; then
+            echo "::error::pnpm audit failed (exit $rc). Check registry connectivity and pnpm output."
+            echo "### Frontend audit unavailable (exit $rc)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Registry or tool error. No reliable vulnerability report was produced." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          {
+            echo '### Frontend production dependencies'
+            jq -r '(.advisories // .vulnerabilities) | [.[] | .severity] |
+              "High \(map(select(. == "high")) | length), critical \(map(select(. == "critical")) | length)"' audit.json
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Check audit exceptions
-        id: exceptions
-        continue-on-error: true
         run: |
-          python3 tools/check_pnpm_audit_exceptions.py \
+          if ! python3 tools/check_pnpm_audit_exceptions.py \
             --audit frontend/audit.json \
-            --exceptions .github/audit-exceptions.yml
-      - name: Flag frontend findings for review
-        if: steps.exceptions.outcome == 'failure'
-        run: |
-          echo '::warning title=Frontend dependency audit::Review the Check audit exceptions log for high or critical findings and expired exceptions.'
+            --exceptions .github/audit-exceptions.yml > "$RUNNER_TEMP/exceptions.log" 2>&1; then
+            echo '::warning title=Frontend dependency audit::Review high or critical findings and expired exceptions in the job summary.'
+            echo '### High or critical findings and exception issues (advisory)' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # Indent untrusted advisory text as a Markdown code block.
+          echo >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' "$RUNNER_TEMP/exceptions.log" | tee -a "$GITHUB_STEP_SUMMARY"

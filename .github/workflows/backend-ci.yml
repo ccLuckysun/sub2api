@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [multi_instance-dev]
   pull_request:
   workflow_dispatch:
 
@@ -16,6 +14,7 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - name: Check Docker Compose simple mode environment
@@ -38,6 +37,7 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - name: Setup pnpm
@@ -58,6 +58,7 @@ jobs:
 
   k3s-ops:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6

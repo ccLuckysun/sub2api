@@ -2,11 +2,16 @@ name: Monitoring runtime
 
 on:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Optional branch, tag or commit to test'
+        type: string
+        required: false
   workflow_call:
     inputs:
       ref:
         type: string
-        required: true
+        required: false
 
 concurrency:
   group: monitoring-runtime-${{ github.workflow }}-${{ inputs.ref || github.ref }}
