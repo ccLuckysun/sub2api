@@ -19,14 +19,14 @@ for arch in "${arches[@]}"; do
       args+=(--tag "$registry:$RELEASE_VERSION" --tag "$registry:latest")
     fi
   done
-  if [[ ${DRY_RUN:-false} == true ]]; then
+  if [[ ${DRY_RUN:-true} != false ]]; then
     args+=(--output "type=oci,dest=$RUNNER_TEMP/sub2api-$arch.oci.tar")
   else
     args+=(--push)
   fi
   docker buildx build "${args[@]}" ".release-context/$arch"
 done
-if [[ ${DRY_RUN:-false} != true && ${SIMPLE_RELEASE:-false} != true ]]; then
+if [[ ${DRY_RUN:-true} == false && ${SIMPLE_RELEASE:-false} != true ]]; then
   major=${RELEASE_VERSION%%.*}
   minor=${RELEASE_VERSION#*.}; minor=${minor%%.*}
   for registry in "${registries[@]}"; do
