@@ -1,0 +1,94 @@
+name: Image forwarding smoke
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Optional branch, tag or commit to test'
+        type: string
+        required: false
+      version:
+        description: 'Optional release version (X.Y.Z or vX.Y.Z)'
+        type: string
+        required: false
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: false
+      version:
+        type: string
+        required: false
+
+concurrency:
+  group: image-e2e-smoke-${{ github.event.pull_request.number || inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Resolve the selected checkout's version and commit
+        id: source
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version }}
+        run: |
+          version="${VERSION_OVERRIDE:-$(./backend/scripts/resolve-version.sh)}"
+          if [[ ! "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a clean X.Y.Z release version"
+            exit 1
+          fi
+          echo "version=${version#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the local production image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          push: false
+          tags: sub2api-image-e2e:ci
+          cache-from: type=gha,scope=image-e2e-smoke
+          cache-to: type=gha,scope=image-e2e-smoke,mode=max
+          build-args: |
+            VERSION=${{ steps.source.outputs.version }}
+            COMMIT=${{ steps.source.outputs.commit }}
+            GOPROXY=https://proxy.golang.org,direct
+            GOSUMDB=sum.golang.org
+      - name: Verify image, forwarding, usage and billing
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          python3 -B deploy/tests/image-e2e-forward-smoke.py \
+            --image sub2api-image-e2e:ci --version "$VERSION" \
+            --output-dir "$RUNNER_TEMP/image-e2e"
+      - name: Record failures before stack startup
+        if: failure()
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p image-e2e
+          if [[ ! -f image-e2e/report.json ]]; then
+            echo '{"status":"FAIL","error":"No smoke report produced. Check the preceding workflow steps."}' > image-e2e/report.json
+          fi
+          if [[ ! -f image-e2e/compose.log ]]; then
+            echo 'No Compose log available.' > image-e2e/compose.log
+          fi
+      - name: Upload sanitized smoke diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-e2e-smoke
+          path: |
+            ${{ runner.temp }}/image-e2e/report.json
+            ${{ runner.temp }}/image-e2e/compose.log
+          retention-days: 3
