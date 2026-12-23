@@ -1,4 +1,4 @@
 apiVersion: v2
 name: sub2api-dual
 version: 0.1.0
-appVersion: "0.1.9"
+appVersion: "0.1.10"
