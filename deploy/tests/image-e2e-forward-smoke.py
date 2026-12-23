@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -470,6 +471,11 @@ def run_stack(image, version, evidence, report):
             try:
                 logs = run(compose + ["logs", "--no-color", "--tail", "300"], cwd=tmp, combined=True)
                 (evidence / "compose.log").write_text(redact(logs, sensitive))
+            except (Failure, OSError, subprocess.SubprocessError) as exc:
+                # Diagnostics must not replace the smoke result or expose raw Docker errors.
+                report["compose_logs_error"] = type(exc).__name__
+                with suppress(OSError):
+                    (evidence / "compose.log").write_text("Failed to collect Compose logs.\n")
             finally:
                 run(compose + ["down", "--volumes", "--remove-orphans"], cwd=tmp, timeout=120)
                 report["cleanup"] = True
