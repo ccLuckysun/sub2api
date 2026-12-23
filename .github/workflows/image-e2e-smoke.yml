@@ -1,6 +1,7 @@
 name: Image forwarding smoke
 
 on:
+  # Run the image forwarding smoke test when a non-main push changes a path below.
   push:
     branches-ignore: [main]
     paths:
