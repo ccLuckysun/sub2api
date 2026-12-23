@@ -1,11 +1,16 @@
 name: Monitoring runtime
 
 on:
+  workflow_dispatch:
   workflow_call:
     inputs:
       ref:
         type: string
         required: true
+
+concurrency:
+  group: monitoring-runtime-${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -17,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

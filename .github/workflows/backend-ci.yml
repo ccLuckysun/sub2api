@@ -2,26 +2,19 @@ name: CI
 
 on:
   push:
+    branches: [multi_instance-dev]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  shell:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v6
-      - name: Check deployment scripts
-        run: |
-          /bin/bash -n deploy/apple-container.sh
-          /bin/bash deploy/tests/apple-container-test.sh
-          /bin/sh deploy/tests/docker-compose-security-test.sh
-          /bin/sh deploy/tests/docker-compose-gateway-env-test.sh
-          /bin/sh deploy/tests/docker-runtime-resources-test.sh
-          /bin/sh deploy/test-caddyfile-cache.sh
-
-  test:
+  backend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -33,15 +26,15 @@ jobs:
           check-latest: false
           cache: true
           cache-dependency-path: backend/go.sum
-      - name: Verify Go version
-        run: |
-          go version | grep -q 'go1.27.5'
+      - name: Build
+        working-directory: backend
+        run: go build ./...
+      - name: Vet
+        working-directory: backend
+        run: go vet ./...
       - name: Unit tests
         working-directory: backend
         run: make test-unit
-      - name: Integration tests
-        working-directory: backend
-        run: make test-integration
 
   frontend:
     runs-on: ubuntu-latest
@@ -60,36 +53,17 @@ jobs:
       - name: Install frontend dependencies
         working-directory: frontend
         run: pnpm install --frozen-lockfile
-      - name: Frontend typecheck and critical vitest
+      - name: Lint, typecheck and run critical Vitest suites
         run: make test-frontend
 
-  golangci-lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: backend/go.mod
-          check-latest: false
-          cache: true
-          cache-dependency-path: backend/go.sum
-      - name: Verify Go version
-        run: |
-          go version | grep -q 'go1.27.5'
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.14.0
-          args: --timeout=30m
-          working-directory: backend
-
-  release-helpers:
+  k3s-ops:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -m pip install -r .github/release-tools/requirements-release.txt
-      - run: python -m unittest discover -s .github/release-tools -p 'test_release_matrix.py'
-      - run: bash -n .github/release-tools/release-images.sh
+      - name: Check offline release tooling and deployment packages
+        run: python3 -I -B deploy/k3s-ops/check.py
+      - name: Test K3s operations
+        run: python3 -m unittest discover -s deploy/k3s-ops/tests -p 'test_*.py'

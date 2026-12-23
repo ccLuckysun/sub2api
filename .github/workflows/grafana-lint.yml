@@ -2,7 +2,23 @@ name: Grafana dashboard lint
 
 on:
   push:
+    branches: [multi_instance-dev]
+    paths:
+      - 'deploy/monitoring/**'
+      - 'deploy/tests/monitoring*'
+      - 'deploy/docker-compose.monitoring.yml'
+      - '.github/workflows/grafana-lint.yml'
   pull_request:
+    paths:
+      - 'deploy/monitoring/**'
+      - 'deploy/tests/monitoring*'
+      - 'deploy/docker-compose.monitoring.yml'
+      - '.github/workflows/grafana-lint.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
