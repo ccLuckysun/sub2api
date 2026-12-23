@@ -1,6 +1,18 @@
 name: Image forwarding smoke
 
 on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - 'docs/legal/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'deploy/Dockerfile'
+      - 'deploy/docker-entrypoint.sh'
+      - 'deploy/tests/**'
+      - '.github/workflows/image-e2e-smoke.yml'
   pull_request:
   workflow_dispatch:
     inputs:
