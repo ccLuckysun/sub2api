@@ -48,15 +48,21 @@ func key(name string) string {
 func main() {
 	https := flag.Bool("https", false, "also connect loopback 18443 to US2 HTTPS after G5 approval")
 	lifetime := flag.Duration("duration", 90*time.Minute, "close all listeners at this deadline")
+	bindInterface := flag.String("bind-interface", "", "bind the encrypted UDP socket to a named interface")
+	mtu := flag.Int("mtu", 1280, "WireGuard tunnel MTU")
 	flag.Parse()
 	require(*lifetime > 0 && *lifetime <= 26*time.Hour, "invalid lifetime")
+	require(*mtu >= 576 && *mtu <= 65535, "invalid MTU")
+	if *bindInterface != "" {
+		require(os.Setenv("SUB2API_WG_BIND_INTERFACE", *bindInterface) == nil, "bind interface")
+	}
 	var target struct{ PublicIP, Tunnel, Access string }
 	require(json.Unmarshal(read("target.json"), &target) == nil && target.Tunnel == "10.88.0.2" && target.Access == "host-nft-wg-roaming", "target")
 	peer := netip.MustParseAddr(target.PublicIP)
 	require(peer.Is4() && peer.IsGlobalUnicast() && !peer.IsPrivate(), "endpoint")
 	me := netip.MustParseAddr("10.88.0.3")
 	us2 := netip.MustParseAddr("10.88.0.2")
-	tun, ns, err := netstack.CreateNetTUN([]netip.Addr{me}, nil, 1380)
+	tun, ns, err := netstack.CreateNetTUN([]netip.Addr{me}, nil, *mtu)
 	require(err == nil, "tunnel")
 	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
 	defer dev.Close()
@@ -77,7 +83,7 @@ func main() {
 	ping, err := ns.DialPingAddr(me, us2)
 	require(err == nil, "ICMP socket")
 	defer ping.Close()
-	for _, size := range []int{32, 1352} {
+	for _, size := range []int{32, *mtu - 28} {
 		ok := 0
 		for i := 1; i <= 10; i++ {
 			body := bytes.Repeat([]byte{byte(i)}, size)
