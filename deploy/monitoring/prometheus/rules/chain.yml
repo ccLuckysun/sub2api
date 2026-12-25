@@ -141,6 +141,56 @@
           "for": "5m"
         }
       ]
+    },
+    {
+      "name": "sub2api-v2-cache",
+      "interval": "15s",
+      "rules": [
+        {
+          "record": "sub2api:prompt_volume:sum_increase_5m",
+          "expr": "sum by (endpoint_class, model_class) (increase(sub2api_prompt_cache_tokens_total{kind=~\"input|cache_read|cache_creation\"}[5m]))"
+        },
+        {
+          "record": "sub2api:prompt_cache_hit:ratio5m",
+          "expr": "sum by (endpoint_class, model_class) (increase(sub2api_prompt_cache_tokens_total{kind=\"cache_read\"}[5m])) / (sub2api:prompt_volume:sum_increase_5m > 0)"
+        },
+        {
+          "alert": "Sub2apiPromptCacheHitRatioDrop",
+          "expr": "sub2api:prompt_cache_hit:ratio5m < 0.5 and sub2api:prompt_cache_hit:ratio5m offset 10m >= 0.8 and sub2api:prompt_volume:sum_increase_5m >= 2000000 and sub2api:prompt_volume:sum_increase_5m offset 10m >= 2000000 unless sum by (endpoint_class, model_class) (increase(sub2api_prompt_cache_tokens_total{kind=\"cache_creation\"}[5m])) >= 0.2 * sub2api:prompt_volume:sum_increase_5m",
+          "for": "3m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.endpoint_class }}/{{ $labels.model_class }} 提示缓存命中率骤降",
+            "description": "近 5 分钟命中率为 {{ $value | humanizePercentage }}，10 分钟前的同长度窗口至少为 80%，两个窗口各有至少 200 万输入 token。请检查缓存键和会话绑定是否变化。"
+          }
+        },
+        {
+          "alert": "Sub2apiHotCacheMissSpike",
+          "expr": "sum by (endpoint_class, model_class) (increase(sub2api_hot_cache_miss_total{severity=~\"zero|low_prefix\"}[5m])) >= 10",
+          "for": "5m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.endpoint_class }}/{{ $labels.model_class }} 长上下文热缓存失配持续升高",
+            "description": "近 5 分钟约有 {{ $value | printf \"%.0f\" }} 次长上下文续接的缓存读取比例低于 10%。请按 zero 和 low_prefix 分别核查完全未命中与短前缀命中。"
+          }
+        },
+        {
+          "alert": "Sub2apiCodexTurnStateMismatchHigh",
+          "expr": "sum by (endpoint_class) (increase(sub2api_codex_turn_state_events_total{action=\"stripped_mismatch\"}[10m])) >= 10 and sum by (endpoint_class) (increase(sub2api_codex_turn_state_events_total{action=\"stripped_mismatch\"}[10m])) > 0.1 * sum by (endpoint_class) (increase(sub2api_codex_turn_state_events_total{action=~\"replayed|stripped_mismatch\"}[10m]))",
+          "for": "5m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "{{ $labels.endpoint_class }} Codex 回合状态跨账号剥离频繁",
+            "description": "近 10 分钟因账号不匹配剥离约 {{ $value | printf \"%.0f\" }} 次回合状态，占回放与剥离事件的比例超过 10%。请检查账号切换和粘性调度。"
+          }
+        }
+      ]
     }
   ]
 }

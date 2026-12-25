@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -33,6 +34,7 @@ type OpenAIRecordUsageInput struct {
 	SessionID          string // 客户端显式会话标识（session_id / X-Session-Id 等请求头），仅用于用量行会话关联
 	BodyBytes          *int64
 	GatewayLatencyMs   *int64
+	CacheContinuation  bool // 仅用于缓存观测：调度命中已有会话/响应绑定，或同一 WS 的后续轮次。
 	RequestPayloadHash string
 	APIKeyService      APIKeyQuotaUpdater
 	QuotaPlatform      string // user×platform quota platform resolved by the handler before async billing.
@@ -305,6 +307,19 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	tokens := result.Usage.billingUsageTokens()
 	actualInputTokens := tokens.InputTokens
 
+	// 确定 RequestedModel（渠道映射前的原始模型）
+	requestedModel := result.Model
+	if input.OriginalModel != "" {
+		requestedModel = input.OriginalModel
+	}
+	if metrics := monitoring.UsageMetricsFromContext(ctx); metrics != nil && !input.CyberBlocked {
+		// 多轮工具循环的合计用量不能代表单轮长上下文。
+		continued := input.CacheContinuation && len(result.TurnUsages) <= 1 && result.SucceededForScheduling()
+		observeForwardOps(func() {
+			metrics.RecordPromptCache(input.InboundEndpoint, requestedModel, tokens.InputTokens, tokens.CacheReadTokens, tokens.CacheCreationTokens, continued)
+		})
+	}
+
 	// Get rate multiplier
 	multiplier := 1.0
 	if s.cfg != nil {
@@ -486,11 +501,6 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 	}
 
-	// 确定 RequestedModel（渠道映射前的原始模型）
-	requestedModel := result.Model
-	if input.OriginalModel != "" {
-		requestedModel = input.OriginalModel
-	}
 	sentModel := upstreamSentModel(result.Model, result.UpstreamModel)
 	if result.UpstreamResponseModelConflict {
 		logger.L().Warn("upstream_response_model_conflict",

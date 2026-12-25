@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline Anthropic and OpenAI fixture for image-e2e-forward-smoke.py."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -12,6 +13,13 @@ MODELS = {"claude-sonnet-4-20250514", "gpt-5.4-mini"}
 PATHS = {"/v1/messages", "/v1/responses", "/v1/chat/completions"}
 REQUESTS = []
 LOCK = threading.Lock()
+
+
+def fingerprint(value):
+    # The smoke runner needs equality only. Never return raw keys or headers.
+    if isinstance(value, str) and value.strip():
+        return hashlib.sha256(value.encode()).hexdigest()
+    return None
 
 
 def message(model, uid, stream):
@@ -141,16 +149,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {})
         api_keys = self.headers.get_all("x-api-key", [])
         auth = self.headers.get_all("authorization", [])
+        record = {
+            "path": path if path in PATHS else "unknown",
+            "model": model,
+            "stream": stream,
+            "api_key_present": bool(api_keys),
+            "authorization_present": bool(auth),
+        }
+        if path == "/v1/responses":
+            sessions = self.headers.get_all("session_id", [])
+            items = body.get("input")
+            record["cache"] = {
+                "prompt_cache_key": fingerprint(body.get("prompt_cache_key")),
+                "session_id": fingerprint(sessions[0]) if len(sessions) == 1 else None,
+                "user_turns": sum(isinstance(i, dict) and i.get("role") == "user" for i in items)
+                if isinstance(items, list) else 0,
+            }
         with LOCK:
-            REQUESTS.append(
-                {
-                    "path": path if path in PATHS else "unknown",
-                    "model": model,
-                    "stream": stream,
-                    "api_key_present": bool(api_keys),
-                    "authorization_present": bool(auth),
-                }
-            )
+            REQUESTS.append(record)
         if path not in PATHS:
             return self.reply(404, {})
         # Require exactly the provisioned upstream credential. Reject duplicates,

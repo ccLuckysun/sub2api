@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,6 +57,60 @@ func bridgeOpsInvoke(s *OpenAIGatewayService, ctx context.Context, c *gin.Contex
 	}
 	return s.ForwardAsChatCompletions(ctx, c, a, input, key, "")
 }
+func TestOpenAIRecordUsagePromptCacheMetrics(t *testing.T) {
+	m, err := monitoring.NewOpsMetrics(prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	ctx := monitoring.WithUsageMetrics(context.Background(), m)
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	in := &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "cache-test", Model: "gpt-5.1",
+			Usage: OpenAIUsage{InputTokens: 819_200, CacheReadInputTokens: 9_984},
+		},
+		APIKey: &APIKey{ID: 1, Group: &Group{RateMultiplier: 1}},
+		User:   &User{ID: 2}, Account: &Account{ID: 3, Type: AccountTypeAPIKey},
+		InboundEndpoint: "/v1/chat/completions", SessionID: "private-session",
+		ChannelUsageFields: ChannelUsageFields{OriginalModel: "private-CODEX-gpt"},
+	}
+	require.NoError(t, svc.RecordUsage(ctx, in))
+	require.Zero(t, testutil.CollectAndCount(m.HotCacheMiss), "a session header alone is not a continuation")
+	require.Equal(t, 809_216, repo.lastLog.InputTokens)
+	require.Equal(t, 9_984, repo.lastLog.CacheReadTokens)
+	cost := repo.lastLog.TotalCost
+
+	in.CacheContinuation = true
+	in.Result.RequestID = "cache-test-next"
+	require.NoError(t, svc.RecordUsage(ctx, in))
+	require.Equal(t, cost, repo.lastLog.TotalCost)
+	require.EqualValues(t, 2*809_216, testutil.ToFloat64(m.PromptCacheTokens.WithLabelValues("chat", "codex", "input")))
+	require.EqualValues(t, 2*9_984, testutil.ToFloat64(m.PromptCacheTokens.WithLabelValues("chat", "codex", "cache_read")))
+	require.EqualValues(t, 1, testutil.ToFloat64(m.HotCacheMiss.WithLabelValues("chat", "codex", "low_prefix")))
+}
+
+func TestOpenAICodexTurnStateMetrics(t *testing.T) {
+	m, err := monitoring.NewOpsMetrics(prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	svc := &OpenAIGatewayService{}
+	c, _ := newTurnStateTestContext(t, 1, "private-session")
+	ctx, _ := monitoring.BeginGatewayRequest(c.Request.Context(), "/v1/responses", m)
+	c.Request = c.Request.WithContext(ctx)
+	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	h := http.Header{}
+	svc.guardOpenAICodexTurnStateEcho(c, account, h)
+	h.Set(openAICodexTurnStateHeader, "private-state")
+	var staged http.Header
+	stageOpenAICodexTurnState(&staged, h)
+	require.Zero(t, testutil.ToFloat64(m.CodexTurnStateEvents.WithLabelValues("responses", "captured")))
+	svc.noteStagedOpenAICodexTurnStateCommitted(c, account, staged)
+	svc.guardOpenAICodexTurnStateEcho(c, account, h)
+	svc.guardOpenAICodexTurnStateEcho(c, &Account{ID: 2, Type: AccountTypeOAuth}, h)
+	require.Empty(t, h.Get(openAICodexTurnStateHeader))
+	for _, action := range []string{"missing", "captured", "replayed", "stripped_mismatch"} {
+		require.EqualValues(t, 1, testutil.ToFloat64(m.CodexTurnStateEvents.WithLabelValues("responses", action)), action)
+	}
+}
+
 func TestOpenAIBridgeOpsMatrix(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	resetGatewayForwardingSettingsCacheForTest(t)

@@ -256,7 +256,6 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
-		_ = scheduleDecision
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// composite 账号池请求的组 effort 策略在账号选定后按账号平台补齐；
@@ -393,6 +392,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			usageBodyBytes, usageGatewayLatencyMs := monitoring.RecorderFromContext(c.Request.Context()).UsageLogFields()
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
+					CacheContinuation:  scheduleDecision.StickySessionHit || scheduleDecision.StickyPreviousHit,
 					BodyBytes:          usageBodyBytes,
 					GatewayLatencyMs:   usageGatewayLatencyMs,
 					Result:             res,

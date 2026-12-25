@@ -778,8 +778,38 @@ func TestOpsRecorderCoverageAndLabelBoundaries(t *testing.T) {
 	}
 }
 
+func TestOpsRecorderCacheCardinality(t *testing.T) {
+	h := newRecorderHarness(t)
+	for _, path := range []string{"/v1/messages", "/v1/chat/completions", "/v1/images/generations", "/v1/embeddings", "/private/a", "/private/b"} {
+		ctx, r := BeginGatewayRequest(context.Background(), path, h.m)
+		m := UsageMetricsFromContext(ctx)
+		require.Same(t, h.m, m)
+		for _, model := range []string{"gpt-5", "gpt-codex", "gemini-3", "claude-4", "private-a", "private-b"} {
+			m.RecordPromptCache(path, model, 100_000, 0, 0, true)
+			m.RecordPromptCache(path, model, 100_000, 1, 0, true)
+		}
+		for _, action := range []string{"captured", "replayed", "missing", "stripped_mismatch", "private-value"} {
+			r.RecordCodexTurnState(action)
+		}
+		r.Finalize(FinalizeInput{Status: 200})
+		r.RecordCodexTurnState("captured")
+	}
+	all := readRecorderMetrics(t, h.registry)
+	require.Len(t, all["sub2api_prompt_cache_tokens_total"], 5*5*3)
+	require.Len(t, all["sub2api_hot_cache_miss_total"], 5*5*2)
+	events := all["sub2api_codex_turn_state_events_total"]
+	require.Len(t, events, 5*4)
+	require.EqualValues(t, 6*4, counters(events))
+	for _, event := range events {
+		require.Contains(t, []string{"captured", "replayed", "missing", "stripped_mismatch"}, event.labels["action"])
+		require.Contains(t, []string{"responses", "chat", "images", "embeddings", "other"}, event.labels["endpoint_class"])
+	}
+}
+
 func TestOpsRecorderNilAndDisabled(t *testing.T) {
 	var r *OpsRecorder
+	r.RecordCodexTurnState("missing")
+	UsageMetricsFromContext(nil).RecordPromptCache("", "", 100_000, 0, 0, true)
 	require.Nil(t, r.BeginResponse(nil))
 	r.MarkFirstContentToken()
 	r.MarkResponseComplete()

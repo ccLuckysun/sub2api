@@ -577,7 +577,7 @@ class TestTier1MonitoringBaseline(unittest.TestCase):
     def test_t1_f15_chain_yml_valid_syntax_and_expected_rules(self) -> None:
         _, chain_data = load_json_with_leading_comments(CHAIN_YML)
         groups = chain_data.get("groups", [])
-        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups), 2)
         self.assertEqual(groups[0]["name"], "sub2api-v2-chain")
         self.assertEqual(groups[0]["interval"], "15s")
         rules = {r["alert"]: r for r in groups[0]["rules"]}
@@ -587,6 +587,26 @@ class TestTier1MonitoringBaseline(unittest.TestCase):
                 self.assertTrue(rule.get("expr", "").strip())
                 self.assertTrue(rule.get("annotations", {}).get("summary"))
                 self.assertTrue(rule.get("annotations", {}).get("description"))
+
+        cache = groups[1]
+        self.assertEqual(cache["name"], "sub2api-v2-cache")
+        self.assertEqual(cache["interval"], "15s")
+        cache_rules = cache["rules"]
+        self.assertCountEqual(
+            [r["record"] for r in cache_rules if "record" in r],
+            ["sub2api:prompt_volume:sum_increase_5m", "sub2api:prompt_cache_hit:ratio5m"],
+        )
+        self.assertCountEqual(
+            [r["alert"] for r in cache_rules if "alert" in r],
+            ["Sub2apiPromptCacheHitRatioDrop", "Sub2apiHotCacheMissSpike", "Sub2apiCodexTurnStateMismatchHigh"],
+        )
+        for rule in cache_rules:
+            with self.subTest(cache_rule=rule.get("record") or rule.get("alert")):
+                self.assertNotEqual("record" in rule, "alert" in rule)
+                self.assertTrue(rule.get("expr", "").strip())
+                if "alert" in rule:
+                    self.assertTrue(rule.get("annotations", {}).get("summary"))
+                    self.assertTrue(rule.get("annotations", {}).get("description"))
 
     def test_t1_f15_chain_yml_core_alert_expressions(self) -> None:
         _, chain_data = load_json_with_leading_comments(CHAIN_YML)

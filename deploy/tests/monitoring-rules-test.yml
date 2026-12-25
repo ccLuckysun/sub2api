@@ -260,3 +260,144 @@ tests:
       - eval_time: 60m
         alertname: Sub2apiUnknownFailureHigh
         exp_alerts: []
+
+  - name: Prompt hit ratio drops from 90% to 10% at 15m and recovers at 25m
+    interval: 15s
+    input_series:
+      - series: 'sub2api_prompt_cache_tokens_total{instance="a",endpoint_class="chat",model_class="codex",kind="input"}'
+        values: '0+20000x60 1380000+180000x39 8420000+20000x19'
+      - series: 'sub2api_prompt_cache_tokens_total{instance="a",endpoint_class="chat",model_class="codex",kind="cache_read"}'
+        values: '0+180000x60 10820000+20000x39 11780000+180000x19'
+      - series: 'sub2api_prompt_cache_tokens_total{instance="a",endpoint_class="chat",model_class="codex",kind="cache_creation"}'
+        values: '0+0x120'
+    promql_expr_test:
+      - expr: sub2api:prompt_volume:sum_increase_5m
+        eval_time: 22m
+        exp_samples:
+          - labels: 'sub2api:prompt_volume:sum_increase_5m{endpoint_class="chat",model_class="codex"}'
+            value: 4000000
+      - expr: sub2api:prompt_cache_hit:ratio5m
+        eval_time: 22m
+        exp_samples:
+          - labels: 'sub2api:prompt_cache_hit:ratio5m{endpoint_class="chat",model_class="codex"}'
+            value: 0.1
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: Sub2apiPromptCacheHitRatioDrop
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: Sub2apiPromptCacheHitRatioDrop
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: Sub2apiPromptCacheHitRatioDrop
+        exp_alerts:
+          - exp_labels: {endpoint_class: chat, model_class: codex, severity: warning}
+            exp_annotations:
+              summary: 'chat/codex 提示缓存命中率骤降'
+              description: '近 5 分钟命中率为 10%，10 分钟前的同长度窗口至少为 80%，两个窗口各有至少 200 万输入 token。请检查缓存键和会话绑定是否变化。'
+      - eval_time: 29m
+        alertname: Sub2apiPromptCacheHitRatioDrop
+        exp_alerts: []
+
+  - name: Low current or baseline volume, cache fills and healthy traffic stay quiet
+    interval: 1m
+    input_series:
+      # Both chat classes fall from 90% to zero. Only one window reaches 2M.
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="chat",model_class="gpt",kind="input"}'
+        values: '0+50000x15 760000+10000x9'
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="chat",model_class="gpt",kind="cache_read"}'
+        values: '0+450000x15 6750000+0x9'
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="chat",model_class="codex",kind="input"}'
+        values: '0+1000x15 515000+500000x9'
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="chat",model_class="codex",kind="cache_read"}'
+        values: '0+9000x15 135000+0x9'
+      # High-volume cache creation after a warm baseline, split across instances.
+      - series: 'sub2api_prompt_cache_tokens_total{instance="a",endpoint_class="responses",model_class="gpt",kind="input"}'
+        values: '0+50000x15 800000+50000x9'
+      - series: 'sub2api_prompt_cache_tokens_total{instance="a",endpoint_class="responses",model_class="gpt",kind="cache_read"}'
+        values: '0+450000x15 6800000+50000x9'
+      - series: 'sub2api_prompt_cache_tokens_total{instance="b",endpoint_class="responses",model_class="gpt",kind="cache_creation"}'
+        values: '0+0x15 400000+400000x9'
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="responses",model_class="codex",kind="input"}'
+        values: '0+50000x25'
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="responses",model_class="codex",kind="cache_read"}'
+        values: '0+450000x25'
+      # A busy but consistently cold model has no warm baseline to drop from.
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="chat",model_class="other",kind="input"}'
+        values: '0+500000x25'
+      - series: 'sub2api_prompt_cache_tokens_total{endpoint_class="chat",model_class="other",kind="cache_read"}'
+        values: '0+0x25'
+    promql_expr_test:
+      - expr: 'sub2api:prompt_cache_hit:ratio5m{endpoint_class="responses"}'
+        eval_time: 22m
+        exp_samples:
+          - labels: 'sub2api:prompt_cache_hit:ratio5m{endpoint_class="responses",model_class="gpt"}'
+            value: 0.1
+          - labels: 'sub2api:prompt_cache_hit:ratio5m{endpoint_class="responses",model_class="codex"}'
+            value: 0.9
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: Sub2apiPromptCacheHitRatioDrop
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: Sub2apiPromptCacheHitRatioDrop
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: Sub2apiHotCacheMissSpike
+        exp_alerts: []
+
+  - name: Hot misses aggregate both severities across instances but not models
+    interval: 1m
+    input_series:
+      - series: 'sub2api_hot_cache_miss_total{instance="a",endpoint_class="chat",model_class="codex",severity="zero"}'
+        values: '0+1x15 15+0x6'
+      - series: 'sub2api_hot_cache_miss_total{instance="b",endpoint_class="chat",model_class="codex",severity="low_prefix"}'
+        values: '0+1x15 15+0x6'
+      - series: 'sub2api_hot_cache_miss_total{instance="a",endpoint_class="chat",model_class="gpt",severity="zero"}'
+        values: '0+1x22'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: Sub2apiHotCacheMissSpike
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: Sub2apiHotCacheMissSpike
+        exp_alerts:
+          - exp_labels: {endpoint_class: chat, model_class: codex, severity: warning}
+            exp_annotations:
+              summary: 'chat/codex 长上下文热缓存失配持续升高'
+              description: '近 5 分钟约有 10 次长上下文续接的缓存读取比例低于 10%。请按 zero 和 low_prefix 分别核查完全未命中与短前缀命中。'
+      - eval_time: 21m
+        alertname: Sub2apiHotCacheMissSpike
+        exp_alerts: []
+
+  - name: Turn state mismatch requires both volume and share, excluding missing and captured
+    interval: 1m
+    input_series:
+      - series: 'sub2api_codex_turn_state_events_total{endpoint_class="chat",action="stripped_mismatch"}'
+        values: '0+2x20 40+0x10'
+      - series: 'sub2api_codex_turn_state_events_total{endpoint_class="chat",action="replayed"}'
+        values: '0+8x31'
+      - series: 'sub2api_codex_turn_state_events_total{endpoint_class="chat",action="missing"}'
+        values: '0+100x31'
+      - series: 'sub2api_codex_turn_state_events_total{endpoint_class="chat",action="captured"}'
+        values: '0+100x31'
+      - series: 'sub2api_codex_turn_state_events_total{endpoint_class="responses",action="stripped_mismatch"}'
+        values: '0+2x31'
+      - series: 'sub2api_codex_turn_state_events_total{endpoint_class="responses",action="replayed"}'
+        values: '0+18x31'
+      - series: 'sub2api_codex_turn_state_events_total{endpoint_class="other",action="stripped_mismatch"}'
+        values: '0 4+0x29'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: Sub2apiCodexTurnStateMismatchHigh
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: Sub2apiCodexTurnStateMismatchHigh
+        exp_alerts:
+          - exp_labels: {endpoint_class: chat, severity: warning}
+            exp_annotations:
+              summary: 'chat Codex 回合状态跨账号剥离频繁'
+              description: '近 10 分钟因账号不匹配剥离约 20 次回合状态，占回放与剥离事件的比例超过 10%。请检查账号切换和粘性调度。'
+      - eval_time: 31m
+        alertname: Sub2apiCodexTurnStateMismatchHigh
+        exp_alerts: []

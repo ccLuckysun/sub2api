@@ -295,9 +295,10 @@ func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecord
 		done = service.InflightReservationFromContext(parent).Acquire()
 	}
 	requestContext := usageRecordContext(parent, context.Background())
+	metrics := monitoring.UsageMetricsFromContext(parent)
 	return func(ctx context.Context) {
 		defer done()
-		task(usageRecordContext(requestContext, ctx))
+		task(monitoring.WithUsageMetrics(usageRecordContext(requestContext, ctx), metrics))
 	}, done
 }
 
@@ -1119,6 +1120,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			usageBodyBytes, usageGatewayLatencyMs := monitoring.RecorderFromContext(c.Request.Context()).UsageLogFields()
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
+					CacheContinuation:  scheduleDecision.StickySessionHit || scheduleDecision.StickyPreviousHit,
 					BodyBytes:          usageBodyBytes,
 					GatewayLatencyMs:   usageGatewayLatencyMs,
 					Result:             res,
@@ -1711,7 +1713,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_messages.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
-		_ = scheduleDecision
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		// composite 账号池 per-attempt 平台策略：对实际选中平台补做 user×platform
@@ -1828,6 +1829,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			usageBodyBytes, usageGatewayLatencyMs := monitoring.RecorderFromContext(c.Request.Context()).UsageLogFields()
 			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
+					CacheContinuation:  scheduleDecision.StickySessionHit || scheduleDecision.StickyPreviousHit,
 					BodyBytes:          usageBodyBytes,
 					GatewayLatencyMs:   usageGatewayLatencyMs,
 					Result:             res,
@@ -3965,6 +3967,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				nativeV2 := service.HasCompactionTriggerInInput(cyberBlockBody)
 				h.submitOpenAIUsageRecordTask(ctx, result, func(taskCtx context.Context) {
 					if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
+						CacheContinuation:  turn > 1 || scheduleDecision.StickySessionHit || scheduleDecision.StickyPreviousHit,
 						BodyBytes:          usageBodyBytes,
 						GatewayLatencyMs:   usageGatewayLatencyMs,
 						Result:             result,

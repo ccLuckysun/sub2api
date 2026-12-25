@@ -34,6 +34,8 @@ func exerciseOpsMetrics(m *OpsMetrics) {
 	m.GatewayRequestDuration.WithLabelValues("responses").Observe(.15)
 	m.WSActiveConnections.WithLabelValues("responses").Set(1)
 	m.WSConnectionsTotal.WithLabelValues("responses", "connected").Inc()
+	m.RecordPromptCache("/v1/chat/completions", "gpt-5", 100_000, 0, 0, true)
+	m.CodexTurnStateEvents.WithLabelValues("responses", "captured").Inc()
 	m.RecordAppState(AppStateSnapshot{
 		DBActiveConnections:         4,
 		DBIdleConnections:           8,
@@ -51,7 +53,7 @@ func TestOpsMetricContract(t *testing.T) {
 	exerciseOpsMetrics(m)
 	families, err := reg.Gather()
 	require.NoError(t, err)
-	require.Len(t, families, 24)
+	require.Len(t, families, 27)
 	duration := []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60}
 	reqDuration := RequestDurationBuckets()
 	body := []float64{1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864, 268435456}
@@ -84,10 +86,14 @@ func TestOpsMetricContract(t *testing.T) {
 		"sub2api_app_concurrency_queue_depth":       {dto.MetricType_GAUGE, nil, nil},
 		"sub2api_ws_active_connections":             {dto.MetricType_GAUGE, []string{"endpoint"}, nil},
 		"sub2api_ws_connections_total":              {dto.MetricType_COUNTER, []string{"endpoint", "outcome"}, nil},
+		"sub2api_prompt_cache_tokens_total":         {dto.MetricType_COUNTER, []string{"endpoint_class", "kind", "model_class"}, nil},
+		"sub2api_hot_cache_miss_total":              {dto.MetricType_COUNTER, []string{"endpoint_class", "model_class", "severity"}, nil},
+		"sub2api_codex_turn_state_events_total":     {dto.MetricType_COUNTER, []string{"action", "endpoint_class"}, nil},
 	}
 	for _, family := range families {
 		spec, ok := specs[family.GetName()]
 		require.True(t, ok, family.GetName())
+		require.NotEmpty(t, family.GetHelp(), family.GetName())
 		require.Equal(t, spec.kind, family.GetType())
 		for _, metric := range family.Metric {
 			var labels []string
@@ -141,7 +147,7 @@ func TestOpsRegistrationIsolationAndErrors(t *testing.T) {
 	require.True(t, errors.As(err, &duplicate))
 	got, err := reg.Gather()
 	require.NoError(t, err)
-	require.Len(t, got, 24)
+	require.Len(t, got, 27)
 	got, err = empty.Gather()
 	require.NoError(t, err)
 	require.Empty(t, got)
@@ -157,6 +163,44 @@ func TestOpsRegistrationIsolationAndErrors(t *testing.T) {
 	require.True(t, partial.Unregister(existing))
 	_, err = NewOpsMetrics(partial)
 	require.NoError(t, err)
+}
+
+func TestOpsPromptCacheMissBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		input, read, creation int
+		continued             bool
+		severity              string
+	}{
+		{"cold", 819_200, 0, 0, false, ""},
+		{"small", 99_999, 0, 0, true, ""},
+		{"cache fill", 100_000, 0, 20_000, true, ""},
+		{"zero", 100_000, 0, 0, true, "zero"},
+		{"collapse", 809_216, 9_984, 0, true, "low_prefix"},
+		{"just below ten percent", 90_001, 10_000, 0, true, "low_prefix"},
+		{"ten percent", 90_000, 10_000, 0, true, ""},
+		{"healthy", 100, 819_200, 0, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewPedanticRegistry()
+			m, err := NewOpsMetrics(reg)
+			require.NoError(t, err)
+			m.RecordPromptCache("/v1/chat/completions", "private-CODEX-gpt", tc.input, tc.read, tc.creation, tc.continued)
+			all := readRecorderMetrics(t, reg)
+			for kind, count := range map[string]int{"input": tc.input, "cache_read": tc.read, "cache_creation": tc.creation} {
+				labels := map[string]string{"endpoint_class": "chat", "model_class": "codex", "kind": kind}
+				require.EqualValues(t, count, metricWithLabels(t, all, "sub2api_prompt_cache_tokens_total", labels).counter)
+			}
+			const misses = "sub2api_hot_cache_miss_total"
+			if tc.severity == "" {
+				require.Empty(t, all[misses])
+				return
+			}
+			require.Len(t, all[misses], 1)
+			labels := map[string]string{"endpoint_class": "chat", "model_class": "codex", "severity": tc.severity}
+			require.EqualValues(t, 1, metricWithLabels(t, all, misses, labels).counter)
+		})
+	}
 }
 
 func TestOpsNativeHistogramScrape(t *testing.T) {

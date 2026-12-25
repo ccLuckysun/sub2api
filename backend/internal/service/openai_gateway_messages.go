@@ -433,8 +433,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
 			req.Header.Del("conversation_id")
 		}
-		if compatTurnState != "" && req.Header.Get("x-codex-turn-state") == "" {
-			req.Header.Set("x-codex-turn-state", compatTurnState)
+		if compatTurnState != "" && req.Header.Get(openAICodexTurnStateHeader) == "" {
+			req.Header.Set(openAICodexTurnStateHeader, compatTurnState)
+			recordOpenAICodexTurnStateEvent(ctx, c, "replayed")
+		} else if account.Platform != PlatformGrok && account.UsesOpenAICodexProtocol() && promptCacheKey != "" &&
+			extractOpenAICodexTurnState(req.Header) == "" && extractOpenAICodexTurnState(c.Request.Header) == "" {
+			// 客户端回带或被守卫剥离的值已在 guardOpenAICodexTurnStateEcho 计数。
+			recordOpenAICodexTurnStateEvent(ctx, c, "missing")
 		}
 		return req, nil
 	}
@@ -571,8 +576,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	if account.UsesOpenAICodexProtocol() && promptCacheKey != "" {
-		if turnState := strings.TrimSpace(resp.Header.Get("x-codex-turn-state")); turnState != "" {
+		if turnState := extractOpenAICodexTurnState(resp.Header); turnState != "" {
 			s.bindOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey, turnState)
+			recordOpenAICodexTurnStateEvent(ctx, c, "captured")
 		}
 	}
 

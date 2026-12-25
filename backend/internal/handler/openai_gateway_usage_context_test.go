@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/stretchr/testify/require"
 )
@@ -27,11 +28,15 @@ func TestSubmitUsageRecordTaskCopiesRequestContext(t *testing.T) {
 func TestOpenAISubmitUsageRecordTaskCopiesRequestContext(t *testing.T) {
 	parent := context.WithValue(context.Background(), ctxkey.ClientRequestID, "openai-client-request-123")
 	parent = context.WithValue(parent, ctxkey.RequestID, "openai-request-456")
+	metrics := &monitoring.OpsMetrics{}
+	parent, _ = monitoring.BeginGatewayRequest(parent, "/v1/responses", metrics)
 
 	var gotClientRequestID string
 	var gotRequestID string
 	h := &OpenAIGatewayHandler{}
 	h.submitUsageRecordTask(parent, func(ctx context.Context) {
+		require.Same(t, metrics, monitoring.UsageMetricsFromContext(ctx))
+		require.Nil(t, monitoring.RecorderFromContext(ctx))
 		gotClientRequestID, _ = ctx.Value(ctxkey.ClientRequestID).(string)
 		gotRequestID, _ = ctx.Value(ctxkey.RequestID).(string)
 	})

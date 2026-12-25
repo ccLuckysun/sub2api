@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +15,13 @@ import (
 // /responses SSE、/responses/compact JSON 与 WS 握手三种响应中捕获，见
 // codex-api/src/sse/responses.rs 与 endpoint/compact.rs）。
 const openAICodexTurnStateHeader = "x-codex-turn-state"
+
+// HTTP 可从 Gin 取记录器，WS 传当前回合的 ctx。只传事件名，不传状态值或会话标识。
+func recordOpenAICodexTurnStateEvent(ctx context.Context, c *gin.Context, action string) {
+	observeForwardOps(func() {
+		opsRecorderFromContext(ctx, c).RecordCodexTurnState(action)
+	})
+}
 
 // turn-state blob 是上游在"出站身份"（含 #5553 指纹收敛改写后的
 // installation/session/thread 标识）下铸造的，同账号回放自洽；跨账号回放
@@ -101,6 +109,7 @@ func extractOpenAICodexTurnState(upstream http.Header) string {
 
 // noteOpenAICodexTurnStateProvenance 记录（下游会话 → 铸造账号）。
 func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context, account *Account) {
+	recordOpenAICodexTurnStateEvent(nil, c, "captured")
 	if s == nil || account == nil || account.ID <= 0 {
 		return
 	}
@@ -124,8 +133,14 @@ func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, acc
 		return
 	}
 	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) == "" {
+		// Messages 兼容桥稍后才注入服务端状态，在最终头确定后再判断缺失。
+		if account.UsesOpenAICodexProtocol() && !isOpenAICompatMessagesBridgeContext(c) {
+			recordOpenAICodexTurnStateEvent(nil, c, "missing")
+		}
 		return
 	}
+	action := "replayed"
+	defer func() { recordOpenAICodexTurnStateEvent(nil, c, action) }()
 	seed := openAICodexTurnStateSeed(c)
 	if seed == "" {
 		return
@@ -145,6 +160,7 @@ func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, acc
 	}
 	if origin.accountID != account.ID {
 		h.Del(openAICodexTurnStateHeader)
+		action = "stripped_mismatch"
 	}
 }
 

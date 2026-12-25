@@ -59,6 +59,9 @@ type OpsMetrics struct {
 	AppConcurrencyQueueDepth  prometheus.Gauge
 	WSActiveConnections       *prometheus.GaugeVec
 	WSConnectionsTotal        *prometheus.CounterVec
+	PromptCacheTokens         *prometheus.CounterVec
+	HotCacheMiss              *prometheus.CounterVec
+	CodexTurnStateEvents      *prometheus.CounterVec
 }
 
 // NewOpsMetrics registers the V2 collectors without touching the default registry.
@@ -93,6 +96,18 @@ func NewOpsMetrics(reg prometheus.Registerer) (*OpsMetrics, error) {
 		AppConcurrencyQueueDepth:  prometheus.NewGauge(prometheus.GaugeOpts{Name: "sub2api_app_concurrency_queue_depth", Help: "Latest observed concurrency queue depth."}),
 		WSActiveConnections:       prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "sub2api_ws_active_connections", Help: "Current active gateway WebSocket connections by endpoint."}, []string{"endpoint"}),
 		WSConnectionsTotal:        prometheus.NewCounterVec(prometheus.CounterOpts{Name: "sub2api_ws_connections_total", Help: "Total gateway WebSocket connections by endpoint and outcome."}, []string{"endpoint", "outcome"}),
+		PromptCacheTokens: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "sub2api_prompt_cache_tokens_total",
+			Help: "Prompt tokens in mutually exclusive input (uncached), cache_read and cache_creation buckets.",
+		}, []string{"endpoint_class", "model_class", "kind"}),
+		HotCacheMiss: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "sub2api_hot_cache_miss_total",
+			Help: "Continued prompts of at least 100000 tokens with no cache writes and a cache read share of zero (zero) or between 0% and 10% exclusive (low_prefix).",
+		}, []string{"endpoint_class", "model_class", "severity"}),
+		CodexTurnStateEvents: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "sub2api_codex_turn_state_events_total",
+			Help: "Codex turn state captured from upstream, replayed or missing on outbound requests, or stripped for account mismatch.",
+		}, []string{"endpoint_class", "action"}),
 	}
 	collectors := []prometheus.Collector{
 		m.RequestPhase,
@@ -119,6 +134,9 @@ func NewOpsMetrics(reg prometheus.Registerer) (*OpsMetrics, error) {
 		m.RequestBodyMax,
 		m.FirstContentTokenMax,
 		m.OpsRecordedRequests,
+		m.PromptCacheTokens,
+		m.HotCacheMiss,
+		m.CodexTurnStateEvents,
 	}
 	for i, c := range collectors {
 		if err := reg.Register(c); err != nil {
@@ -141,6 +159,31 @@ func NewOpsMetrics(reg prometheus.Registerer) (*OpsMetrics, error) {
 		}
 	}
 	return m, nil
+}
+
+// RecordPromptCache observes disjoint billing buckets. A sticky selection or a
+// later WS turn signals reuse. A cache write may be a legitimate initial fill.
+func (m *OpsMetrics) RecordPromptCache(path, model string, input, read, creation int, continued bool) {
+	if m == nil || input < 0 || read < 0 || creation < 0 || (input == 0 && read == 0 && creation == 0) {
+		return
+	}
+	endpoint, class := EndpointClass(path), ModelClass(model)
+	if m.PromptCacheTokens != nil {
+		m.PromptCacheTokens.WithLabelValues(endpoint, class, "input").Add(float64(input))
+		m.PromptCacheTokens.WithLabelValues(endpoint, class, "cache_read").Add(float64(read))
+		m.PromptCacheTokens.WithLabelValues(endpoint, class, "cache_creation").Add(float64(creation))
+	}
+	const minHotPromptTokens = 100_000
+	total := input + read
+	if m.HotCacheMiss == nil || !continued || creation != 0 || total < minHotPromptTokens {
+		return
+	}
+	switch {
+	case read == 0:
+		m.HotCacheMiss.WithLabelValues(endpoint, class, "zero").Inc()
+	case read <= (total-1)/10: // Strictly below 10%, without multiplying large token counts.
+		m.HotCacheMiss.WithLabelValues(endpoint, class, "low_prefix").Inc()
+	}
 }
 
 // RecordAppState updates the five application/infrastructure state gauges.

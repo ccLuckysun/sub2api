@@ -223,6 +223,20 @@ def check_response(path, stream, content_type, raw):
     require(text == TEXT and tokens == expected, f"{label} incorrect text or token counts")
 
 
+def check_chat_sessions(observed, turns):
+    # The same two prompts are interleaved across sessions, so a key derived
+    # solely from the first user message would fail the isolation check.
+    for field in ("prompt_cache_key", "session_id"):
+        identities = {}
+        for index, session, turn in turns:
+            cache = observed[index].get("cache", {})
+            require(cache.get("user_turns") == turn, "incorrect Chat history in Responses input")
+            value = cache.get(field)
+            require(value, f"missing or ambiguous upstream {field}")
+            require(identities.setdefault(session, value) == value, f"{field} changed between turns")
+        require(len(set(identities.values())) == len(identities) == 2, f"{field} reused across sessions")
+
+
 def smoke(config, version, http, sql, report, sensitive):
     env = config["services"]["sub2api"]["environment"]
     upstream = config["services"]["mock"]["environment"]
@@ -313,6 +327,7 @@ def smoke(config, version, http, sql, report, sensitive):
 
     expected_requests = []
     expected_usage = Counter()
+    chat_turns = []
     for path in (MESSAGES, RESPONSES, CHAT):
         anthropic = path == MESSAGES
         platform = "anthropic" if anthropic else "openai"
@@ -330,13 +345,24 @@ def smoke(config, version, http, sql, report, sensitive):
             report["checks"].append("invalid key rejected with 401")
         elif path == RESPONSES:
             payload = {"model": model, "input": "hello"}
-        for stream in (False, True):
-            payload["stream"] = stream
+        cases = [(payload, stream, None, 0) for stream in (False, True)]
+        if path == CHAT:
+            history = [{"role": "user", "content": "remember this"}]
+            for turn, stream in enumerate((False, True), start=1):
+                for session in ("smoke-a", "smoke-b"):
+                    cases.append(({"model": model, "messages": history}, stream, session, turn))
+                history = history + [{"role": "assistant", "content": TEXT}, {"role": "user", "content": "continue"}]
+        for body, stream, session, turn in cases:
+            payload = {**body, "stream": stream}
+            request_headers = headers
+            if session:
+                request_headers = {**headers, "session_id": session}
+                chat_turns.append((len(expected_requests), session, turn))
             if path == CHAT and stream:
                 payload["stream_options"] = {"include_usage": True}
             deadline = time.monotonic() + 5
             while True:
-                status, content_type, raw = http(APP, path, payload, headers)
+                status, content_type, raw = http(APP, path, payload, request_headers)
                 # Allow a newly created account's scheduler snapshot to appear.
                 # Never repeat a request that reached the upstream.
                 if stream or status != 503 or time.monotonic() >= deadline:
@@ -345,6 +371,8 @@ def smoke(config, version, http, sql, report, sensitive):
                     break
                 time.sleep(0.5)
             label = f"{path} stream={stream}"
+            if session:
+                label += f" session={session} turn={turn}"
             require(status == 200, f"{label} HTTP {status}")
             check_response(path, stream, content_type, raw)
             report["checks"].append(label)
@@ -363,9 +391,14 @@ def smoke(config, version, http, sql, report, sensitive):
 
     check_billing(api, sql, user_id, expected_usage, report)
     observed = requests(http)
+    require(len(observed) == len(expected_requests), f"unexpected upstream request count ({len(observed)})")
+    check_chat_sessions(observed, chat_turns)
+    for record in observed:
+        record.pop("cache", None)
     require(observed == expected_requests, f"unexpected upstream traffic ({len(observed)} requests)")
     report["upstream"] = observed
-    report["checks"].append("six authenticated upstream requests including Chat to Responses conversion")
+    report["checks"].append(f"{len(observed)} authenticated upstream requests including Chat to Responses conversion")
+    report["checks"].append("stable prompt_cache_key and session_id within each Chat session and isolation across sessions")
 
 
 def requests(http):
@@ -375,9 +408,10 @@ def requests(http):
 
 
 def check_billing(api, sql, user_id, expected, report):
+    expected_rows = sum(expected.values())
     deadline = time.monotonic() + 25
     while True:
-        usage = api("/admin/usage?exact_total=true")
+        usage = api(f"/admin/usage?exact_total=true&page_size={expected_rows}")
         db = json.loads(
             sql(f"""
             SELECT json_build_object(
@@ -389,8 +423,8 @@ def check_billing(api, sql, user_id, expected, report):
         """)
         )
         if (
-            usage["total"] >= 6
-            and db["rows"] >= 6
+            usage["total"] >= expected_rows
+            and db["rows"] >= expected_rows
             and db["balance"] < 1000
             and abs(1000 - db["balance"] - db["actual_cost"]) < 1e-8
         ):
@@ -400,7 +434,7 @@ def check_billing(api, sql, user_id, expected, report):
         )
         time.sleep(0.5)
     rows = usage["items"]
-    require(len(rows) == usage["total"] == db["rows"] == 6, "unexpected usage counts")
+    require(len(rows) == usage["total"] == db["rows"] == expected_rows, "unexpected usage counts")
     require(db["all_billed"] and db["total_cost"] > 0 and 0 < db["balance"] < 1000, "no balance deduction")
     require(sorted(db["ids"]) == sorted(r["id"] for r in rows), "API and PG usage IDs differ")
     actual = Counter(
@@ -418,7 +452,7 @@ def check_billing(api, sql, user_id, expected, report):
     )
     require(actual == expected and all(r["total_cost"] > 0 for r in rows), "unexpected usage details")
     report["billing"] = db
-    report["checks"].append("six matching API and PostgreSQL charges with balance deduction")
+    report["checks"].append(f"{expected_rows} matching API and PostgreSQL charges with balance deduction")
 
 
 def redact(log, sensitive):

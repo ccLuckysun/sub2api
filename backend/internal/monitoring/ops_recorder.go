@@ -181,6 +181,51 @@ func RecorderFromContext(ctx context.Context) *OpsRecorder {
 	return r
 }
 
+type usageMetricsKey struct{}
+
+// WithUsageMetrics carries only the shared collectors into a detached billing
+// task. The request recorder and its metadata stay on the request goroutine.
+func WithUsageMetrics(ctx context.Context, metrics *OpsMetrics) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if metrics == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, usageMetricsKey{}, metrics)
+}
+
+// UsageMetricsFromContext supports both detached and inline usage recording.
+func UsageMetricsFromContext(ctx context.Context) *OpsMetrics {
+	if ctx == nil {
+		return nil
+	}
+	if m, ok := ctx.Value(usageMetricsKey{}).(*OpsMetrics); ok {
+		return m
+	}
+	if r := RecorderFromContext(ctx); r != nil {
+		return r.metrics
+	}
+	return nil
+}
+
+// RecordCodexTurnState accepts only the four actions in the metric contract.
+func (r *OpsRecorder) RecordCodexTurnState(action string) {
+	if r == nil || r.metrics == nil || r.metrics.CodexTurnStateEvents == nil {
+		return
+	}
+	switch action {
+	case "captured", "replayed", "missing", "stripped_mismatch":
+	default:
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.finalized {
+		r.metrics.CodexTurnStateEvents.WithLabelValues(r.endpointClass(), action).Inc()
+	}
+}
+
 // WithAttempt carries one application-level attempt through request contexts.
 // A nil attempt explicitly masks an inherited handle; nil ctx uses Background.
 func WithAttempt(ctx context.Context, a *OpsAttempt) context.Context {
