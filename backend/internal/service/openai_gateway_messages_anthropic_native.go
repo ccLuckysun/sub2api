@@ -524,7 +524,7 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				if !clientDisconnected {
 					streamOps.content(trimmed, "")
 				}
-				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
+				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" && !anthropicStreamDataIsPing(trimmed) {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}

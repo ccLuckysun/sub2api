@@ -1487,10 +1487,6 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if clientDisconnected {
 				continue
 			}
-			if refusalDetector.Enabled() && !clientOutputStarted && !refusalDetector.ShouldReleaseClientOutput() {
-				keepaliveTimer.Reset(keepaliveInterval)
-				continue
-			}
 			if elapsed := time.Since(lastDownstreamWriteAt); elapsed < keepaliveInterval {
 				keepaliveTimer.Reset(keepaliveInterval - elapsed)
 				continue
@@ -1504,6 +1500,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				setSSEHeaders(c)
 			}
 			n, err := fmt.Fprint(c.Writer, ":\n\n")
+			recordOpenAIStreamKeepaliveBytes(c, n)
 			if err != nil {
 				logger.L().Info("openai chat_completions stream: client disconnected during keepalive",
 					zap.String("request_id", requestID),
@@ -1512,7 +1509,6 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				openAIBridgeAbort(c)
 				continue
 			}
-			recordOpenAIStreamKeepaliveBytes(c, n)
 			c.Writer.Flush()
 			lastDownstreamWriteAt = time.Now()
 			keepaliveTimer.Reset(keepaliveInterval)
@@ -1539,7 +1535,8 @@ func writeChatCompletionsErrorWithCode(c *gin.Context, statusCode int, errType, 
 	if code != "" {
 		errObj["code"] = code
 	}
-	if c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+	if c.Writer != nil && gatewaySSEStarted(c) {
+		MarkOpsStreamError(c, errType, message, statusCode)
 		payload, err := json.Marshal(gin.H{"error": errObj})
 		if err != nil {
 			payload = []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`)

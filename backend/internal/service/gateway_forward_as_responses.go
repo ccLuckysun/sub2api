@@ -868,7 +868,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			break
 		}
 		contentToken.anthropicEvent(&rawEvent)
-		if firstChunk {
+		if firstChunk && rawEvent.Type != "ping" {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms

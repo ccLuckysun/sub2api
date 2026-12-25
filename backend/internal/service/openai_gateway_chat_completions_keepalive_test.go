@@ -176,8 +176,8 @@ func TestForwardAsChatCompletions_LargeBodyReasoningReleasesPendingAndSendsKeepa
 			done <- callResult{res: res, err: err}
 		}()
 
-		// Stage 1: after response.created alone, refusalDetector must hold both pendingSSE and keepalive
-		// even across a full keepalive interval.
+		// Stage 1: hold the role chunk, but keep the connection alive without
+		// committing semantic output or preventing failover.
 		_, err := io.WriteString(pw, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ka_2\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\",\"output\":[]}}\n\n")
 		require.NoError(t, err)
 		synctest.Wait()
@@ -185,8 +185,9 @@ func TestForwardAsChatCompletions_LargeBodyReasoningReleasesPendingAndSendsKeepa
 		synctest.Wait()
 
 		out, flushes := sw.snapshot()
-		require.Empty(t, out, "pending role chunk and keepalive must stay held before refusalDetector releases output")
-		require.Equal(t, 0, flushes)
+		require.Equal(t, ":\n\n", out)
+		require.Equal(t, 1, flushes)
+		require.Equal(t, -1, OpenAICompactKeepaliveAdjustedWrittenSize(c))
 
 		// Stage 2: injecting a zero-chunk reasoning item must flush the held pending role chunk immediately,
 		// without advancing virtual time or waiting for text/keepalive.
@@ -196,8 +197,9 @@ func TestForwardAsChatCompletions_LargeBodyReasoningReleasesPendingAndSendsKeepa
 
 		out, flushes = sw.snapshot()
 		require.Contains(t, out, `"role":"assistant"`, "zero-chunk reasoning event must immediately release held pending role chunk")
-		require.NotContains(t, out, ":\n\n", "keepalive must not have fired yet right after pending flush")
-		require.Equal(t, 1, flushes)
+		require.Equal(t, 1, strings.Count(out, ":\n\n"))
+		require.Equal(t, 2, flushes)
+		require.Equal(t, len(out)-len(":\n\n"), OpenAICompactKeepaliveAdjustedWrittenSize(c))
 
 		// Stage 3: advancing past one keepalive interval while upstream sends non-emitted reasoning events
 		// must emit a keepalive comment.
@@ -209,8 +211,9 @@ func TestForwardAsChatCompletions_LargeBodyReasoningReleasesPendingAndSendsKeepa
 		}
 
 		out, _ = sw.snapshot()
-		require.Contains(t, out, ":\n\n", "keepalive must be sent during long reasoning after pending release")
-		require.Less(t, strings.Index(out, `"role":"assistant"`), strings.Index(out, ":\n\n"))
+		require.Equal(t, 2, strings.Count(out, ":\n\n"), "keepalive must be sent during long reasoning after pending release")
+		require.Less(t, strings.Index(out, `"role":"assistant"`), strings.LastIndex(out, ":\n\n"))
+		require.Equal(t, len(out)-2*len(":\n\n"), OpenAICompactKeepaliveAdjustedWrittenSize(c))
 
 		// Stage 4: final answer and usage complete cleanly.
 		_, err = io.WriteString(pw, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"final answer\"}\n\n")
