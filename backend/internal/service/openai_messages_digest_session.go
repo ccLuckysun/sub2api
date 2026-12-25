@@ -4,22 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 )
-
-type openAICompatAnthropicDigestBinding struct {
-	PromptCacheKey string
-	ExpiresAt      time.Time
-}
-
-func (b openAICompatAnthropicDigestBinding) sessionExpiresAt() time.Time { return b.ExpiresAt }
-func (b openAICompatAnthropicDigestBinding) sessionCost() int            { return len(b.PromptCacheKey) }
-func (b openAICompatAnthropicDigestBinding) cloneSessionValue() sessionMemoryValue {
-	b.PromptCacheKey = strings.Clone(b.PromptCacheKey)
-	return b
-}
 
 func buildOpenAICompatAnthropicDigestChain(req *apicompat.AnthropicRequest) string {
 	if req == nil {
@@ -59,12 +46,9 @@ func (s *OpenAIGatewayService) findOpenAICompatAnthropicDigestPromptCacheKey(acc
 	if ns == "" {
 		return "", ""
 	}
-	if raw, chain, ok := s.openaiCompatAnthropicDigestSessions.longestDigestPrefix(ns, digestChain); ok {
-		if binding, ok := raw.(openAICompatAnthropicDigestBinding); ok {
-			return binding.PromptCacheKey, chain
-		}
-	}
-	return "", ""
+	shared, _ := s.cache.(DigestSessionCache)
+	promptCacheKey, _, matchedChain, _ = findDigestSession(&s.openaiCompatAnthropicDigestSessions, shared, ns, digestChain)
+	return promptCacheKey, matchedChain
 }
 
 func (s *OpenAIGatewayService) bindOpenAICompatAnthropicDigestPromptCacheKey(account *Account, cAPIKeyID int64, digestChain, promptCacheKey, oldDigestChain string) {
@@ -75,14 +59,8 @@ func (s *OpenAIGatewayService) bindOpenAICompatAnthropicDigestPromptCacheKey(acc
 	if ns == "" {
 		return
 	}
-	binding := openAICompatAnthropicDigestBinding{
-		PromptCacheKey: strings.TrimSpace(promptCacheKey),
-		ExpiresAt:      time.Now().Add(s.openAIWSResponseStickyTTL()),
-	}
-	s.openaiCompatAnthropicDigestSessions.Store(ns+digestChain, binding)
-	if oldDigestChain != "" && oldDigestChain != digestChain {
-		s.openaiCompatAnthropicDigestSessions.Delete(ns + oldDigestChain)
-	}
+	shared, _ := s.cache.(DigestSessionCache)
+	saveDigestSession(&s.openaiCompatAnthropicDigestSessions, shared, ns, digestChain, oldDigestChain, strings.TrimSpace(promptCacheKey), 0, s.openAIWSResponseStickyTTL())
 }
 
 func promptCacheKeyFromAnthropicDigest(digestChain string) string {

@@ -23,6 +23,8 @@ func recordOpenAICodexTurnStateEvent(ctx context.Context, c *gin.Context, action
 	})
 }
 
+const openAIChatTurnStateKey = "openai_chat_turn_state_prompt_cache_key"
+
 // turn-state blob 是上游在"出站身份"（含 #5553 指纹收敛改写后的
 // installation/session/thread 标识）下铸造的，同账号回放自洽；跨账号回放
 // （failover 换号后客户端仍回带旧账号的 blob）是代理链独有、真实 Codex
@@ -33,19 +35,33 @@ type openAICodexTurnStateOrigin struct {
 	expiresAt time.Time
 }
 
+// OpenAICodexTurnStateCache optionally shares the latest minting account
+// across gateways. Reads return the remaining TTL and account zero on a miss.
+type OpenAICodexTurnStateCache interface {
+	SetOpenAICodexTurnStateOrigin(ctx context.Context, seed string, accountID int64, ttl time.Duration) error
+	GetOpenAICodexTurnStateOrigin(ctx context.Context, seed string) (int64, time.Duration, error)
+}
+
 // openAICodexTurnStateSeed 返回溯源表键：API Key + 客户端原始会话标识。
 // 客户端会话标识取自请求头（与指纹收敛的 thread 派生同源，见
 // extractClientSessionID），确保同一下游会话的记录/守卫两侧使用同一键。
-// 无会话标识时返回空串，表示不做跟踪（保持透传现状）。
+// 无会话头时，Chat 兼容桥按 prompt_cache_key 跟踪，WS 接入按执行作用域
+// 或会话哈希跟踪。各自使用独立命名空间，均无标识则保持透传。
 func openAICodexTurnStateSeed(c *gin.Context) string {
 	if c == nil || c.Request == nil {
 		return ""
 	}
-	sessionID := extractClientSessionID(c.Request.Header)
-	if sessionID == "" {
-		return ""
+	apiKey := strconv.FormatInt(getAPIKeyIDFromContext(c), 10) + "\x00"
+	if sessionID := extractClientSessionID(c.Request.Header); sessionID != "" {
+		return apiKey + sessionID
 	}
-	return strconv.FormatInt(getAPIKeyIDFromContext(c), 10) + "\x00" + sessionID
+	if key := c.GetString(openAIChatTurnStateKey); key != "" {
+		return "chat\x00" + apiKey + key
+	}
+	if hash := strings.TrimSpace(c.GetString(openAIWSIngressSessionHashContextKey)); hash != "" {
+		return "ws\x00" + apiKey + hash
+	}
+	return ""
 }
 
 // relayOpenAICodexTurnState 将上游响应中的 turn-state 显式写入下游响应头，
@@ -109,7 +125,12 @@ func extractOpenAICodexTurnState(upstream http.Header) string {
 
 // noteOpenAICodexTurnStateProvenance 记录（下游会话 → 铸造账号）。
 func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context, account *Account) {
-	recordOpenAICodexTurnStateEvent(nil, c, "captured")
+	recordOpenAICodexTurnStateEvent(OpenAIWSTurnContext(nil, c), c, "captured")
+	s.saveOpenAICodexTurnStateOrigin(c, account)
+}
+
+// Reusing a pooled connection can refresh provenance without a new handshake.
+func (s *OpenAIGatewayService) saveOpenAICodexTurnStateOrigin(c *gin.Context, account *Account) {
 	if s == nil || account == nil || account.ID <= 0 {
 		return
 	}
@@ -117,51 +138,94 @@ func (s *OpenAIGatewayService) noteOpenAICodexTurnStateProvenance(c *gin.Context
 	if seed == "" {
 		return
 	}
-	s.openaiCodexTurnStateOrigins.Store(seed, openAICodexTurnStateOrigin{
-		accountID: account.ID,
-		expiresAt: time.Now().Add(s.openAIWSSessionStickyTTL()),
-	})
+	ttl := s.openAIWSSessionStickyTTL()
+	s.storeOpenAICodexTurnStateOrigin(seed, account.ID, time.Now().Add(ttl))
+	if cache, ok := s.cache.(OpenAICodexTurnStateCache); ok {
+		// A non-empty seed requires a request.
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(c.Request.Context(), openAITurnStateRedisTimeout)
+		defer cancel()
+		_ = cache.SetOpenAICodexTurnStateOrigin(ctx, seed, account.ID, ttl)
+	}
+}
+
+func (s *OpenAIGatewayService) storeOpenAICodexTurnStateOrigin(seed string, accountID int64, expiresAt time.Time) {
+	s.openaiCodexTurnStateOrigins.Store(seed, openAICodexTurnStateOrigin{accountID: accountID, expiresAt: expiresAt})
 	s.sweepOpenAICodexTurnStateOrigins()
 }
 
-// guardOpenAICodexTurnStateEcho 出站守卫：客户端回带的 turn-state 若已知由
-// 其他账号铸造则剥离，同账号或无溯源记录时保持原样。只剥离、不注入——
-// /responses 路径的客户端是真实 Codex，会按自身回合语义自行回带；服务端
-// 注入是 Claude 兼容桥（无法回带的客户端）的专属行为。
+// HTTP 兼容桥会在守卫之后注入账号绑定的状态，届时才能判断是否缺失。
 func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, account *Account, h http.Header) {
+	action := s.guardOpenAICodexTurnState(c, account, h)
+	if action == "missing" && c != nil && (isOpenAICompatMessagesBridgeContext(c) || c.GetString(openAIChatTurnStateKey) != "") {
+		return
+	}
+	recordOpenAICodexTurnStateEvent(OpenAIWSTurnContext(nil, c), c, action)
+}
+
+// 兼容桥只补当前账号的状态。客户端回带或被守卫剥离的值已经计过一次。
+func applyOpenAICompatTurnState(ctx context.Context, c *gin.Context, h http.Header, saved string) {
+	if extractOpenAICodexTurnState(h) != "" {
+		return
+	}
+	action := "missing"
+	if saved != "" {
+		h.Set(openAICodexTurnStateHeader, saved)
+		action = "replayed"
+	}
+	if extractOpenAICodexTurnState(c.Request.Header) == "" {
+		recordOpenAICodexTurnStateEvent(ctx, c, action)
+	}
+}
+
+// Only strip known cross-account echoes. WS can prepare headers speculatively,
+// so return the decision for accounting when a dial actually takes place.
+func (s *OpenAIGatewayService) guardOpenAICodexTurnState(c *gin.Context, account *Account, h http.Header) string {
 	if s == nil || h == nil || account == nil {
-		return
+		return ""
 	}
-	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) == "" {
-		// Messages 兼容桥稍后才注入服务端状态，在最终头确定后再判断缺失。
-		if account.UsesOpenAICodexProtocol() && !isOpenAICompatMessagesBridgeContext(c) {
-			recordOpenAICodexTurnStateEvent(nil, c, "missing")
+	if extractOpenAICodexTurnState(h) == "" {
+		if account.UsesOpenAICodexProtocol() {
+			return "missing"
 		}
-		return
+		return ""
 	}
-	action := "replayed"
-	defer func() { recordOpenAICodexTurnStateEvent(nil, c, action) }()
 	seed := openAICodexTurnStateSeed(c)
 	if seed == "" {
-		return
+		return "replayed"
 	}
+	if cache, ok := s.cache.(OpenAICodexTurnStateCache); ok {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(c.Request.Context(), openAITurnStateRedisTimeout)
+		defer cancel()
+		start := time.Now()
+		id, ttl, err := cache.GetOpenAICodexTurnStateOrigin(ctx, seed)
+		if err == nil && id > 0 {
+			s.storeOpenAICodexTurnStateOrigin(seed, id, start.Add(ttl))
+			if id != account.ID {
+				h.Del(openAICodexTurnStateHeader)
+				return "stripped_mismatch"
+			}
+			return "replayed"
+		}
+	}
+	// A prior write may only have reached this gateway during a Redis outage.
 	raw, ok := s.openaiCodexTurnStateOrigins.Load(seed)
 	if !ok {
-		return
+		return "replayed"
 	}
 	origin, ok := raw.(openAICodexTurnStateOrigin)
 	if !ok {
 		s.openaiCodexTurnStateOrigins.Delete(seed)
-		return
+		return "replayed"
 	}
 	if !origin.expiresAt.IsZero() && time.Now().After(origin.expiresAt) {
 		s.openaiCodexTurnStateOrigins.Delete(seed)
-		return
+		return "replayed"
 	}
 	if origin.accountID != account.ID {
 		h.Del(openAICodexTurnStateHeader)
-		action = "stripped_mismatch"
+		return "stripped_mismatch"
 	}
+	return "replayed"
 }
 
 // sweepOpenAICodexTurnStateOrigins 机会式清扫过期溯源记录：每 256 次写入

@@ -19,6 +19,25 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// Header refreshes and reused leases do not send a new handshake. Count a
+// failed dial's outbound decision, but never capture its response headers.
+func recordOpenAIWSHandshakeTurnState(ctx context.Context, c *gin.Context, action string, lease *openAIWSConnLease, err error) {
+	var dialErr *openAIWSDialError
+	if err != nil {
+		if errors.As(err, &dialErr) {
+			recordOpenAICodexTurnStateEvent(ctx, c, action)
+		}
+		return
+	}
+	if lease == nil || lease.Reused() {
+		return
+	}
+	recordOpenAICodexTurnStateEvent(ctx, c, action)
+	if strings.TrimSpace(lease.HandshakeHeader(openAIWSTurnStateHeader)) != "" {
+		recordOpenAICodexTurnStateEvent(ctx, c, "captured")
+	}
+}
+
 func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	ctx context.Context,
 	c *gin.Context,
@@ -134,7 +153,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		sessionHash = executionScope
 	}
 	if turnState == "" && stateStore != nil && sessionHash != "" {
-		if savedTurnState, ok := stateStore.GetSessionTurnState(groupID, sessionHash); ok {
+		if savedTurnState, ok := getOpenAIWSAccountTurnState(stateStore, groupID, sessionHash, account.ID); ok {
 			turnState = savedTurnState
 		}
 	}
@@ -227,6 +246,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			return ""
 		}(),
 	})
+	recordOpenAIWSHandshakeTurnState(ctx, c, sessionResolution.TurnStateAction, lease, err)
 	if err != nil {
 		var agentDialErr *openAIWSDialError
 		if s.isAgentIdentityAccount(ctx, account) && errors.As(err, &agentDialErr) && isAgentIdentityTaskInvalidWSDialError(agentDialErr) && agentTaskRecoveryTried != nil && !*agentTaskRecoveryTried {
@@ -329,8 +349,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		len(handshakeTurnState),
 	)
 	if handshakeTurnState != "" {
+		s.saveOpenAICodexTurnStateOrigin(c, account)
 		if stateStore != nil && sessionHash != "" {
-			stateStore.BindSessionTurnState(groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
+			bindOpenAIWSAccountTurnState(stateStore, groupID, sessionHash, account.ID, handshakeTurnState, s.openAIWSSessionStickyTTL())
 		}
 		if c != nil {
 			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)

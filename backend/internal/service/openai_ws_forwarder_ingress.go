@@ -329,6 +329,108 @@ func newOpenAIWSDownstreamWriteContext(controlCtx context.Context, hooks *OpenAI
 	return context.WithTimeout(writeParent, timeout)
 }
 
+// Resolve once per account attempt. The handshake and every outbound frame
+// must agree on the generated IDs, including the random turn ID.
+func stageOpenAIWSFingerprint(c *gin.Context, account *Account) *codexFingerprintIDs {
+	var headers http.Header
+	if c != nil && c.Request != nil {
+		headers = c.Request.Header
+	}
+	fpIDs := resolveCodexFingerprintIDsFromRequest(account, headers)
+	stageCodexFingerprintIDs(c, fpIDs)
+	if fpIDs == nil {
+		return nil
+	}
+	// Body processing captures the first create's session. Do not mutate
+	// the snapshot used by handshake builders.
+	bodyIDs := *fpIDs
+	return &bodyIDs
+}
+
+func applyOpenAIWSFingerprint(payload []byte, fpIDs *codexFingerprintIDs) ([]byte, error) {
+	if fpIDs == nil {
+		return payload, nil
+	}
+	switch strings.TrimSpace(gjson.GetBytes(payload, "type").String()) {
+	case "session.update":
+		return updateOpenAIWSSessionFingerprint(payload, fpIDs)
+	case "response.create":
+	default:
+		return payload, nil
+	}
+	// HTTP has one body per attempt. A WS can carry multiple child sessions:
+	// only the first create's default key may converge, and only on frames
+	// still naming that same session. Preserve other account-scoped keys.
+	session := gjson.GetBytes(payload, "client_metadata.session_id")
+	captureCodexFingerprintOriginalBodySessionIDRaw(fpIDs, session)
+	frameIDs := *fpIDs
+	if session.Type != gjson.String || strings.TrimSpace(session.String()) != fpIDs.originalBodySessionID {
+		frameIDs.originalBodySessionID = ""
+	}
+	body, _, err := applyCodexFingerprintClientMetadataRaw(payload, &frameIDs)
+	return body, err
+}
+
+// Control frames may carry identity metadata but do not create a turn.
+// Replace existing fields only, including inside serialized turn metadata.
+func updateOpenAIWSSessionFingerprint(payload []byte, ids *codexFingerprintIDs) ([]byte, error) {
+	raw := gjson.GetBytes(payload, "client_metadata")
+	if !raw.IsObject() {
+		return payload, nil
+	}
+	var meta map[string]any
+	if err := decodeOpenAIJSONUseNumber([]byte(raw.Raw), &meta); err != nil {
+		return payload, err
+	}
+	replace := func(m map[string]any, name string, v any) bool {
+		if _, ok := m[name]; !ok {
+			return false
+		}
+		m[name] = v
+		return true
+	}
+	update := func(m map[string]any, installation, window string) bool {
+		changed := replace(m, installation, ids.installationID)
+		if ids.mode != codexFingerprintDevice {
+			changed = replace(m, "session_id", ids.sessionID) || changed
+			changed = replace(m, "thread_id", ids.threadID) || changed
+			changed = replace(m, "turn_id", ids.turnID) || changed
+			changed = replace(m, window, ids.windowID) || changed
+		}
+		return changed
+	}
+	changed := update(meta, "x-codex-installation-id", "x-codex-window-id")
+	if embedded, ok := meta[openAIWSTurnMetadataHeader].(string); ok {
+		var turn map[string]any
+		if decodeOpenAIJSONUseNumber([]byte(embedded), &turn) == nil && update(turn, "installation_id", "window_id") {
+			encoded, err := marshalCodexTurnMetadata(turn)
+			if err != nil {
+				return payload, err
+			}
+			meta[openAIWSTurnMetadataHeader] = string(encoded)
+			changed = true
+		}
+	}
+	if !changed {
+		return payload, nil
+	}
+	return sjson.SetBytes(payload, "client_metadata", meta)
+}
+
+// Use the original client identity for both handshake guards and provenance,
+// before account scoping or fingerprint rewriting changes its thread ID.
+func (s *OpenAIGatewayService) stageOpenAIWSIngressSessionHash(c *gin.Context, raw []byte) string {
+	if c == nil || c.Request == nil {
+		return ""
+	}
+	hash := s.GenerateSessionHash(c, raw)
+	if scope, _ := resolveOpenAIWSExecutionScope(c, raw, getAPIKeyIDFromContext(c)); scope != "" {
+		hash = scope
+	}
+	c.Set(openAIWSIngressSessionHashContextKey, hash)
+	return hash
+}
+
 func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	ctx context.Context,
 	c *gin.Context,
@@ -338,6 +440,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	firstClientMessage []byte,
 	hooks *OpenAIWSIngressHooks,
 ) (returnErr error) {
+	stageCodexFingerprintIDs(c, nil)
 	if s == nil {
 		return errors.New("service is nil")
 	}
@@ -858,7 +961,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	turnState := strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 	stateStore := s.getOpenAIWSStateStore()
 	groupID := getOpenAIGroupIDFromContext(c)
-	apiKeyID := getAPIKeyIDFromContext(c)
 	storeDisabledConnMode := s.openAIWSStoreDisabledConnMode()
 	sessionHash := ""
 	preferredConnID := ""
@@ -866,10 +968,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	refreshIngressRouteState := func(payload openAIWSClientPayload) {
 		// 会话级状态按执行作用域隔离：codex 多智能体共用 session-id，只有线程标识能把
 		// 父线程与子智能体区分开；没有声明身份时沿用原会话哈希。账号粘性仍由 handler 决定。
-		sessionHash = s.GenerateSessionHash(c, payload.rawForHash)
-		if scope, _ := resolveOpenAIWSExecutionScope(c, payload.rawForHash, apiKeyID); scope != "" {
-			sessionHash = scope
-		}
+		sessionHash = s.stageOpenAIWSIngressSessionHash(c, payload.rawForHash)
 		preferredConnID = ""
 		storeDisabled = s.isOpenAIWSStoreDisabledInRequestRaw(payload.payloadRaw, account)
 		if useHTTPBridge {
@@ -878,7 +977,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return
 		}
 		if turnState == "" && stateStore != nil && sessionHash != "" {
-			if savedTurnState, ok := stateStore.GetSessionTurnState(groupID, sessionHash); ok {
+			if savedTurnState, ok := getOpenAIWSAccountTurnState(stateStore, groupID, sessionHash, account.ID); ok {
 				turnState = savedTurnState
 			}
 		}
@@ -942,9 +1041,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if turnState != "" && c != nil && c.Request != nil {
 				c.Request.Header.Set(openAIWSTurnStateHeader, turnState)
-			}
-			if c != nil && sessionHash != "" {
-				c.Set(openAIWSIngressSessionHashContextKey, sessionHash)
 			}
 			boundaryPayload, contextWindowBoundary, boundaryErr := normalizeOpenAIWSContextWindowBoundary(
 				currentBridgePayload.payloadRaw,
@@ -1139,6 +1235,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if hooks != nil && hooks.AfterTurn != nil {
 				hooks.AfterTurn(turn, result, bridgeErr)
 			}
+			if bridgeErr == nil && result != nil {
+				if bridgeTurnState := strings.TrimSpace(result.ResponseHeaders.Get(openAIWSTurnStateHeader)); bridgeTurnState != "" {
+					// Follow-up turns on this bridge retain their own upstream state;
+					// publishing it by session hash would leak it to independent bridges.
+					turnState = bridgeTurnState
+					// Only share the minting account, never this bridge's blob.
+					s.noteOpenAICodexTurnStateProvenance(c, account)
+				}
+			}
 			if bridgeErr == nil {
 				tracker.FinalizeTurn(nil, 0)
 			}
@@ -1197,11 +1302,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			history.budget.LogSize(openAIWSLegacyBridgeHistoryPath)
-			if bridgeTurnState := strings.TrimSpace(result.ResponseHeaders.Get(openAIWSTurnStateHeader)); bridgeTurnState != "" {
-				// Follow-up turns on this bridge retain their own upstream state;
-				// publishing it by session hash would leak it to independent bridges.
-				turnState = bridgeTurnState
-			}
 			if contextWindowBoundary.WindowID != "" {
 				lastBridgeWindowID = contextWindowBoundary.WindowID
 			}
@@ -1239,8 +1339,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 	}
 
+	// The HTTP bridge stages its own IDs per HTTP request. Only the native
+	// pool path reaches this point.
+	fpIDs := stageOpenAIWSFingerprint(c, account)
 	firstRoutingFields := gjson.GetManyBytes(firstPayload.payloadRaw, "model", "service_tier")
-	wsHeaders, _, buildHdrErr := s.buildOpenAIWSHeaders(
+	wsHeaders, sessionResolution, buildHdrErr := s.buildOpenAIWSHeaders(
 		ctx,
 		c,
 		account,
@@ -1338,6 +1441,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
 		lease, acquireErr := pool.Acquire(acquireCtx, req)
 		acquireCancel()
+		recordOpenAIWSHandshakeTurnState(tracker.ActiveContext(ctx), c, sessionResolution.TurnStateAction, lease, acquireErr)
 		var dialErr *openAIWSDialError
 		if acquireErr != nil && s.isAgentIdentityAccount(ctx, account) && errors.As(acquireErr, &dialErr) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
@@ -1397,8 +1501,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		connID := strings.TrimSpace(lease.ConnID())
 		if handshakeTurnState := strings.TrimSpace(lease.HandshakeHeader(openAIWSTurnStateHeader)); handshakeTurnState != "" {
 			turnState = handshakeTurnState
+			s.saveOpenAICodexTurnStateOrigin(c, account)
 			if stateStore != nil && sessionHash != "" {
-				stateStore.BindSessionTurnState(groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
+				bindOpenAIWSAccountTurnState(stateStore, groupID, sessionHash, account.ID, handshakeTurnState, s.openAIWSSessionStickyTTL())
 			}
 			updatedHeaders := cloneHeader(baseAcquireReq.Headers)
 			if updatedHeaders == nil {
@@ -1406,6 +1511,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			updatedHeaders.Set(openAIWSTurnStateHeader, handshakeTurnState)
 			baseAcquireReq.Headers = updatedHeaders
+			sessionResolution.TurnStateAction = "replayed"
 		}
 		logOpenAIWSModeInfo(
 			"ingress_ws_upstream_connected account_id=%d turn=%d conn_id=%s conn_reused=%v conn_idle_ms=%d conn_age_ms=%d upstream_pings=%d conn_pick_ms=%d queue_wait_ms=%d preferred_conn_id=%s",
@@ -1462,6 +1568,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if converted {
 				upstreamPayload = listPayload
 			}
+		}
+		// Keep the saved payload free of outbound IDs for replay and failover.
+		upstreamPayload, fpErr := applyOpenAIWSFingerprint(upstreamPayload, fpIDs)
+		if fpErr != nil {
+			return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket fingerprint metadata", fpErr)
 		}
 		written, err := lease.WriteJSONWithContextTimeoutCounted(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout())
 		observeForwardOps(func() {
@@ -2551,7 +2662,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if nextPayload.promptCacheKey != "" {
 			// ingress 会话在整个客户端 WS 生命周期内复用同一上游连接；
 			// prompt_cache_key 对握手头的更新仅在未来需要重新建连时生效。
-			updatedHeaders, _, updHdrErr := s.buildOpenAIWSHeaders(
+			updatedHeaders, updatedResolution, updHdrErr := s.buildOpenAIWSHeaders(
 				ctx,
 				c,
 				account,
@@ -2568,6 +2679,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				logOpenAIWSModeInfo("ingress_ws_update_headers_failed account_id=%d err=%v", account.ID, updHdrErr)
 			} else {
 				baseAcquireReq.Headers = updatedHeaders
+				sessionResolution = updatedResolution
 			}
 		}
 		setOpenAICodexRoutingHint(baseAcquireReq.Headers, account, nextRoutingFields[0].String(), nextRoutingFields[1].String())

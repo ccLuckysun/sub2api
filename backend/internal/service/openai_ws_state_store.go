@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ const (
 	openAIWSStateStoreCleanupMaxPerMap = 512
 	openAIWSStateStoreMaxEntriesPerMap = 65536
 	openAIWSStateStoreRedisTimeout     = 3 * time.Second
+	openAITurnStateRedisTimeout        = 500 * time.Millisecond
 )
 
 type openAIWSAccountBinding struct {
@@ -37,8 +39,28 @@ type openAIWSConnBinding struct {
 	expiresAt time.Time
 }
 
+// OpenAIWSTurnStateCache is an optional GatewayCache capability. Reads return
+// the binding and remaining TTL, or zero values on an authoritative miss.
+type OpenAIWSTurnStateCache interface {
+	SetOpenAIWSTurnState(ctx context.Context, key string, state OpenAIWSTurnState, ttl time.Duration) error
+	GetOpenAIWSTurnState(ctx context.Context, key string) (OpenAIWSTurnState, time.Duration, error)
+	DeleteOpenAIWSTurnState(ctx context.Context, key string) error
+}
+
+// OpenAIInvalidEncryptedCache shares only rejected content digests. Marks
+// merge atomically and reads include the remaining lifetime of the set.
+type OpenAIInvalidEncryptedCache interface {
+	MarkOpenAIInvalidEncrypted(ctx context.Context, key string, digests []string, limit int, ttl time.Duration) error
+	GetOpenAIInvalidEncrypted(ctx context.Context, key string) ([]string, time.Duration, error)
+}
+
+type OpenAIWSTurnState struct {
+	AccountID int64
+	TurnState string
+}
+
 type openAIWSTurnStateBinding struct {
-	turnState string
+	OpenAIWSTurnState
 	expiresAt time.Time
 }
 
@@ -86,7 +108,7 @@ type OpenAIWSStateStore interface {
 
 	// invalid_encrypted_content lineage：按会话记录已被上游拒绝的
 	// encrypted_content 摘要，后续 turn 进场时仅剥离命中项，避免同一失效
-	// 密文随客户端历史反复触发"整包被拒→剥离→重试/重连"。仅进程内有效。
+	// 密文随客户端历史反复触发"整包被拒→剥离→重试/重连"。
 	MarkSessionInvalidEncryptedContent(groupID int64, sessionHash string, digests []string, ttl time.Duration)
 	GetSessionInvalidEncryptedContentDigests(groupID int64, sessionHash string) map[string]struct{}
 	// HasAnySessionInvalidEncryptedContent 是热路径快速探测：全局无记录时
@@ -108,8 +130,9 @@ type defaultOpenAIWSStateStore struct {
 	sessionToConnMu      sync.RWMutex
 	sessionToConn        map[string]openAIWSSessionConnBinding
 
-	sessionInvalidEncryptedMu sync.RWMutex
-	sessionInvalidEncrypted   map[string]openAIWSInvalidEncryptedBinding
+	sessionInvalidEncryptedMu   sync.RWMutex
+	invalidEncryptedReadBackoff openAIRedisReadBackoff
+	sessionInvalidEncrypted     map[string]openAIWSInvalidEncryptedBinding
 
 	lastCleanupUnixNano atomic.Int64
 }
@@ -331,39 +354,91 @@ func (s *defaultOpenAIWSStateStore) DeleteResponseConn(responseID string) {
 	s.responseToConnMu.Unlock()
 }
 
+// Keep the execution-scope key intact so preemption still deletes the whole
+// binding. Only replay a saved handshake for the account that minted it.
+type openAIWSAccountTurnStateStore interface {
+	bindSessionTurnState(groupID int64, sessionHash string, state OpenAIWSTurnState, ttl time.Duration)
+	getSessionTurnState(groupID int64, sessionHash string) OpenAIWSTurnState
+}
+
+func bindOpenAIWSAccountTurnState(store OpenAIWSStateStore, groupID int64, sessionHash string, accountID int64, turnState string, ttl time.Duration) {
+	if scoped, ok := store.(openAIWSAccountTurnStateStore); ok {
+		scoped.bindSessionTurnState(groupID, sessionHash, OpenAIWSTurnState{AccountID: accountID, TurnState: turnState}, ttl)
+		return
+	}
+	store.BindSessionTurnState(groupID, sessionHash, turnState, ttl)
+}
+
+func getOpenAIWSAccountTurnState(store OpenAIWSStateStore, groupID int64, sessionHash string, accountID int64) (string, bool) {
+	if scoped, ok := store.(openAIWSAccountTurnStateStore); ok {
+		state := scoped.getSessionTurnState(groupID, sessionHash)
+		if state.AccountID != accountID {
+			return "", false
+		}
+		return state.TurnState, state.TurnState != ""
+	}
+	return store.GetSessionTurnState(groupID, sessionHash)
+}
+
 func (s *defaultOpenAIWSStateStore) BindSessionTurnState(groupID int64, sessionHash, turnState string, ttl time.Duration) {
+	s.bindSessionTurnState(groupID, sessionHash, OpenAIWSTurnState{TurnState: turnState}, ttl)
+}
+
+func (s *defaultOpenAIWSStateStore) bindSessionTurnState(groupID int64, sessionHash string, state OpenAIWSTurnState, ttl time.Duration) {
 	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
-	state := strings.TrimSpace(turnState)
-	if key == "" || state == "" {
+	state.TurnState = strings.TrimSpace(state.TurnState)
+	if key == "" || state.TurnState == "" {
 		return
 	}
 	ttl = normalizeOpenAIWSTTL(ttl)
 	s.maybeCleanup()
-
-	s.sessionToTurnStateMu.Lock()
-	ensureBindingCapacity(s.sessionToTurnState, key, openAIWSStateStoreMaxEntriesPerMap)
-	s.sessionToTurnState[key] = openAIWSTurnStateBinding{
-		turnState: state,
-		expiresAt: time.Now().Add(ttl),
+	s.storeLocalTurnState(key, state, time.Now().Add(ttl))
+	if cache, ok := s.cache.(OpenAIWSTurnStateCache); ok {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		_ = cache.SetOpenAIWSTurnState(ctx, key, state, ttl)
 	}
-	s.sessionToTurnStateMu.Unlock()
+}
+
+func (s *defaultOpenAIWSStateStore) storeLocalTurnState(key string, state OpenAIWSTurnState, expiresAt time.Time) {
+	s.sessionToTurnStateMu.Lock()
+	defer s.sessionToTurnStateMu.Unlock()
+	if state.TurnState == "" {
+		delete(s.sessionToTurnState, key)
+		return
+	}
+	ensureBindingCapacity(s.sessionToTurnState, key, openAIWSStateStoreMaxEntriesPerMap)
+	s.sessionToTurnState[key] = openAIWSTurnStateBinding{OpenAIWSTurnState: state, expiresAt: expiresAt}
 }
 
 func (s *defaultOpenAIWSStateStore) GetSessionTurnState(groupID int64, sessionHash string) (string, bool) {
+	state := s.getSessionTurnState(groupID, sessionHash)
+	return state.TurnState, state.TurnState != ""
+}
+
+func (s *defaultOpenAIWSStateStore) getSessionTurnState(groupID int64, sessionHash string) OpenAIWSTurnState {
 	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
 	if key == "" {
-		return "", false
+		return OpenAIWSTurnState{}
 	}
 	s.maybeCleanup()
-
-	now := time.Now()
+	if cache, ok := s.cache.(OpenAIWSTurnStateCache); ok {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		start := time.Now()
+		state, ttl, err := cache.GetOpenAIWSTurnState(ctx, key)
+		if err == nil {
+			s.storeLocalTurnState(key, state, start.Add(ttl))
+			return state
+		}
+	}
 	s.sessionToTurnStateMu.RLock()
 	binding, ok := s.sessionToTurnState[key]
 	s.sessionToTurnStateMu.RUnlock()
-	if !ok || now.After(binding.expiresAt) || strings.TrimSpace(binding.turnState) == "" {
-		return "", false
+	if !ok || time.Now().After(binding.expiresAt) {
+		return OpenAIWSTurnState{}
 	}
-	return binding.turnState, true
+	return binding.OpenAIWSTurnState
 }
 
 func (s *defaultOpenAIWSStateStore) DeleteSessionTurnState(groupID int64, sessionHash string) {
@@ -371,9 +446,12 @@ func (s *defaultOpenAIWSStateStore) DeleteSessionTurnState(groupID int64, sessio
 	if key == "" {
 		return
 	}
-	s.sessionToTurnStateMu.Lock()
-	delete(s.sessionToTurnState, key)
-	s.sessionToTurnStateMu.Unlock()
+	s.storeLocalTurnState(key, OpenAIWSTurnState{}, time.Time{})
+	if cache, ok := s.cache.(OpenAIWSTurnStateCache); ok {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		_ = cache.DeleteOpenAIWSTurnState(ctx, key)
+	}
 }
 
 func (s *defaultOpenAIWSStateStore) BindSessionConn(groupID int64, sessionHash, connID string, ttl time.Duration) {
@@ -429,19 +507,35 @@ func (s *defaultOpenAIWSStateStore) MarkSessionInvalidEncryptedContent(groupID i
 	ttl = normalizeOpenAIWSTTL(ttl)
 	s.maybeCleanup()
 
-	now := time.Now()
+	// Bound and deduplicate the write independently of the local set, which
+	// may be stale. Keep the first distinct digests in their original order.
+	updates := make([]string, 0, min(len(digests), openAIWSInvalidEncryptedDigestsPerSession))
+	seen := make(map[string]struct{}, cap(updates))
 	overflowed := 0
+	for _, digest := range digests {
+		digest = strings.TrimSpace(digest)
+		if _, duplicate := seen[digest]; digest == "" || duplicate {
+			continue
+		}
+		if len(updates) >= openAIWSInvalidEncryptedDigestsPerSession {
+			overflowed++
+			continue
+		}
+		seen[digest] = struct{}{}
+		updates = append(updates, digest)
+	}
+	if len(updates) == 0 {
+		return
+	}
+
+	now := time.Now()
 	s.sessionInvalidEncryptedMu.Lock()
 	ensureBindingCapacity(s.sessionInvalidEncrypted, key, openAIWSStateStoreMaxEntriesPerMap)
 	binding, ok := s.sessionInvalidEncrypted[key]
 	if !ok || now.After(binding.expiresAt) || binding.digests == nil {
-		binding = openAIWSInvalidEncryptedBinding{digests: make(map[string]struct{}, len(digests))}
+		binding = openAIWSInvalidEncryptedBinding{digests: seen}
 	}
-	for _, digest := range digests {
-		digest = strings.TrimSpace(digest)
-		if digest == "" {
-			continue
-		}
+	for _, digest := range updates {
 		if len(binding.digests) >= openAIWSInvalidEncryptedDigestsPerSession {
 			if _, exists := binding.digests[digest]; !exists {
 				overflowed++
@@ -453,6 +547,12 @@ func (s *defaultOpenAIWSStateStore) MarkSessionInvalidEncryptedContent(groupID i
 	binding.expiresAt = now.Add(ttl)
 	s.sessionInvalidEncrypted[key] = binding
 	s.sessionInvalidEncryptedMu.Unlock()
+
+	if shared, ok := s.cache.(OpenAIInvalidEncryptedCache); ok {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		_ = shared.MarkOpenAIInvalidEncrypted(ctx, key, updates, openAIWSInvalidEncryptedDigestsPerSession, ttl)
+	}
 
 	// HasAny/Get 在每个 OpenAI 请求热路径上抢同一把锁，日志 IO 必须在锁外。
 	if overflowed > 0 {
@@ -471,6 +571,42 @@ func (s *defaultOpenAIWSStateStore) GetSessionInvalidEncryptedContentDigests(gro
 	}
 	s.maybeCleanup()
 
+	if shared, ok := s.cache.(OpenAIInvalidEncryptedCache); ok && !s.invalidEncryptedReadBackoff.paused() {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		s.sessionInvalidEncryptedMu.RLock()
+		before := s.sessionInvalidEncrypted[key].expiresAt
+		s.sessionInvalidEncryptedMu.RUnlock()
+		start := time.Now()
+		members, ttl, err := shared.GetOpenAIInvalidEncrypted(ctx, key)
+		s.invalidEncryptedReadBackoff.observe(ctx, err)
+		if err == nil {
+			if len(members) == 0 && before.IsZero() {
+				return nil
+			}
+			var digests map[string]struct{}
+			if len(members) > 0 {
+				digests = make(map[string]struct{}, len(members))
+				for _, digest := range members {
+					digests[digest] = struct{}{}
+				}
+			}
+			// Never hold the local lock during Redis I/O or overwrite a
+			// concurrent local mark with an older snapshot.
+			s.sessionInvalidEncryptedMu.Lock()
+			if s.sessionInvalidEncrypted[key].expiresAt == before {
+				if len(digests) == 0 {
+					delete(s.sessionInvalidEncrypted, key)
+				} else {
+					ensureBindingCapacity(s.sessionInvalidEncrypted, key, openAIWSStateStoreMaxEntriesPerMap)
+					s.sessionInvalidEncrypted[key] = openAIWSInvalidEncryptedBinding{digests: maps.Clone(digests), expiresAt: start.Add(ttl)}
+				}
+			}
+			s.sessionInvalidEncryptedMu.Unlock()
+			return digests
+		}
+	}
+
 	now := time.Now()
 	s.sessionInvalidEncryptedMu.RLock()
 	defer s.sessionInvalidEncryptedMu.RUnlock()
@@ -478,14 +614,14 @@ func (s *defaultOpenAIWSStateStore) GetSessionInvalidEncryptedContentDigests(gro
 	if !ok || now.After(binding.expiresAt) || len(binding.digests) == 0 {
 		return nil
 	}
-	digests := make(map[string]struct{}, len(binding.digests))
-	for digest := range binding.digests {
-		digests[digest] = struct{}{}
-	}
-	return digests
+	return maps.Clone(binding.digests)
 }
 
 func (s *defaultOpenAIWSStateStore) HasAnySessionInvalidEncryptedContent() bool {
+	// An empty local map cannot rule out marks made on another node.
+	if _, ok := s.cache.(OpenAIInvalidEncryptedCache); ok && !s.invalidEncryptedReadBackoff.paused() {
+		return true
+	}
 	s.sessionInvalidEncryptedMu.RLock()
 	defer s.sessionInvalidEncryptedMu.RUnlock()
 	return len(s.sessionInvalidEncrypted) > 0
@@ -658,9 +794,13 @@ func openAIWSSessionTurnStateKey(groupID int64, sessionHash string) string {
 	return fmt.Sprintf("%d:%s", groupID, hash)
 }
 
-func withOpenAIWSStateStoreRedisTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+func withOpenAIWSStateStoreRedisTimeout(ctx context.Context, limit ...time.Duration) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithTimeout(ctx, openAIWSStateStoreRedisTimeout)
+	timeout := openAIWSStateStoreRedisTimeout
+	if len(limit) > 0 {
+		timeout = min(timeout, limit[0])
+	}
+	return context.WithTimeout(ctx, timeout)
 }

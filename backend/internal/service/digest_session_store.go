@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
@@ -9,7 +10,15 @@ import (
 // digestSessionTTL 摘要会话默认 TTL
 const digestSessionTTL = 5 * time.Minute
 
-// sessionEntry flat cache 条目
+// DigestSessionCache is an optional GatewayCache capability. The session ID
+// is a UUID for gateway stickiness or a prompt_cache_key for Messages.
+// A successful read with an empty matched chain is an authoritative miss.
+type DigestSessionCache interface {
+	SetDigestSession(ctx context.Context, namespace, chain, oldChain, sessionID string, accountID int64, ttl time.Duration) error
+	FindDigestSession(ctx context.Context, namespace, chain string) (sessionID string, accountID int64, matchedChain string, ttl time.Duration, err error)
+}
+
+// sessionEntry stores the UUID or compat prompt cache key in the local fallback.
 type sessionEntry struct {
 	uuid      string
 	accountID int64
@@ -24,11 +33,12 @@ func (e *sessionEntry) cloneSessionValue() sessionMemoryValue {
 	return &cloned
 }
 
-// DigestSessionStore 内存摘要会话存储（有界 TTL 缓存，增量摘要索引）
+// DigestSessionStore 摘要会话存储（共享缓存可选，本地有界 TTL 缓存降级）
 // key: "{groupID}:{prefixHash}|{digestChain}" → *sessionEntry
 type DigestSessionStore struct {
-	cache sessionMemoryCache
-	ttl   time.Duration
+	cache  sessionMemoryCache
+	shared DigestSessionCache
+	ttl    time.Duration
 }
 
 // NewDigestSessionStore 创建内存摘要会话存储
@@ -40,6 +50,11 @@ func NewDigestSessionStore() *DigestSessionStore {
 
 func (s *DigestSessionStore) Close() { s.cache.Close() }
 
+// Called during gateway construction, before the store serves requests.
+func (s *DigestSessionStore) setCache(cache GatewayCache) {
+	s.shared, _ = cache.(DigestSessionCache)
+}
+
 // Save 保存摘要会话。oldDigestChain 为 Find 返回的 matchedChain，用于删旧 key。
 func (s *DigestSessionStore) Save(groupID int64, prefixHash, digestChain, uuid string, accountID int64, oldDigestChain string) {
 	if digestChain == "" {
@@ -50,9 +65,24 @@ func (s *DigestSessionStore) Save(groupID int64, prefixHash, digestChain, uuid s
 	if ttl <= 0 {
 		ttl = digestSessionTTL
 	}
-	s.cache.Store(ns+digestChain, &sessionEntry{uuid: uuid, accountID: accountID, expiresAt: time.Now().Add(ttl)})
+	saveDigestSession(&s.cache, s.shared, ns, digestChain, oldDigestChain, uuid, accountID, ttl)
+}
+
+func saveDigestSession(local *sessionMemoryCache, shared DigestSessionCache, ns, digestChain, oldDigestChain, sessionID string, accountID int64, ttl time.Duration) {
+	local.mu.Lock()
+	local.storeLocked(ns+digestChain, &sessionEntry{uuid: sessionID, accountID: accountID, expiresAt: time.Now().Add(ttl)})
 	if oldDigestChain != "" && oldDigestChain != digestChain {
-		s.cache.Delete(ns + oldDigestChain)
+		if old := local.entries[ns+oldDigestChain]; old != nil {
+			if entry, ok := old.Value.(*sessionMemoryEntry).value.(*sessionEntry); ok && entry.uuid == sessionID && entry.accountID == accountID {
+				local.removeLocked(old)
+			}
+		}
+	}
+	local.mu.Unlock()
+	if shared != nil {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		_ = shared.SetDigestSession(ctx, ns, digestChain, oldDigestChain, sessionID, accountID, ttl)
 	}
 }
 
@@ -61,8 +91,23 @@ func (s *DigestSessionStore) Find(groupID int64, prefixHash, digestChain string)
 	if digestChain == "" {
 		return "", 0, "", false
 	}
-	ns := buildNS(groupID, prefixHash)
-	if val, chain, ok := s.cache.longestDigestPrefix(ns, digestChain); ok {
+	return findDigestSession(&s.cache, s.shared, buildNS(groupID, prefixHash), digestChain)
+}
+
+func findDigestSession(local *sessionMemoryCache, shared DigestSessionCache, ns, digestChain string) (string, int64, string, bool) {
+	if shared != nil && !local.digestReadBackoff.paused() {
+		refresh := local.prepareDigestRefresh(ns, digestChain)
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		start := time.Now()
+		id, accountID, matched, ttl, err := shared.FindDigestSession(ctx, ns, digestChain)
+		local.digestReadBackoff.observe(ctx, err)
+		if err == nil {
+			refresh(matched, &sessionEntry{uuid: id, accountID: accountID, expiresAt: start.Add(ttl)})
+			return id, accountID, matched, matched != ""
+		}
+	}
+	if val, chain, ok := local.longestDigestPrefix(ns, digestChain); ok {
 		if e, ok := val.(*sessionEntry); ok {
 			return e.uuid, e.accountID, chain, true
 		}

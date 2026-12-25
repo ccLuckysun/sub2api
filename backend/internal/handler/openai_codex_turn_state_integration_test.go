@@ -11,12 +11,16 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -33,8 +37,10 @@ type codexTurnAttempt struct {
 // handler and gateway, including account selection, conversion and failover.
 type codexTurnUpstream struct {
 	service.HTTPUpstream
-	attempts []codexTurnAttempt
-	failAt   int
+	attempts    []codexTurnAttempt
+	failAt      int
+	keepaliveAt int
+	metrics     *monitoring.OpsMetrics
 }
 
 func (u *codexTurnUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
@@ -59,6 +65,15 @@ func (u *codexTurnUpstream) Do(req *http.Request, _ string, accountID int64, _ i
 		`data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"turn-ok"}` + "\n\n" +
 		`data: {"type":"response.completed","response":{"id":"resp_pc","object":"response","model":"gpt-5.4","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"turn-ok"}]}],"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}` + "\n\n"
 	resp := preContentSSEResponse(io.NopCloser(strings.NewReader(events)))
+	if call == u.keepaliveAt {
+		// Delay even response.created so no semantic chunk precedes the heartbeat.
+		reader, writer := io.Pipe()
+		resp.Body = reader
+		time.AfterFunc(1500*time.Millisecond, func() {
+			defer writer.Close()
+			_, _ = io.WriteString(writer, events)
+		})
+	}
 	resp.Header.Set(codexStateHeader, fmt.Sprintf("state-%d", call))
 	return resp, nil
 }
@@ -76,6 +91,9 @@ func newCodexTurnRouter(t *testing.T, upstream *codexTurnUpstream) *gin.Engine {
 	}
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.MaxAccountSwitches = 2
+	if upstream.keepaliveAt != 0 {
+		cfg.Gateway.StreamKeepaliveInterval = 1
+	}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)
 	gateway := service.NewOpenAIGatewayService(
@@ -90,8 +108,14 @@ func newCodexTurnRouter(t *testing.T, upstream *codexTurnUpstream) *gin.Engine {
 	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
+		if upstream.metrics != nil {
+			ctx, rec := monitoring.BeginGatewayRequest(c.Request.Context(), c.Request.URL.Path, upstream.metrics)
+			c.Request = c.Request.WithContext(ctx)
+			defer func() { rec.Finalize(monitoring.FinalizeInput{Status: c.Writer.Status()}) }()
+		}
 		c.Set(string(middleware.ContextKeyAPIKey), key)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: key.User.ID})
+		c.Next()
 	})
 	router.POST("/v1/messages", h.Messages)
 	router.POST("/v1/responses", h.Responses)
@@ -101,7 +125,7 @@ func newCodexTurnRouter(t *testing.T, upstream *codexTurnUpstream) *gin.Engine {
 
 type codexTurnInput struct {
 	session, conversation, state string
-	stream, followup             bool
+	stream, followup, trailer    bool
 }
 
 func postCodexTurn(t *testing.T, router *gin.Engine, path string, turn codexTurnInput) http.Header {
@@ -138,7 +162,15 @@ func postCodexTurn(t *testing.T, router *gin.Engine, path string, turn codexTurn
 	} else {
 		require.True(t, json.Valid(rec.Body.Bytes()))
 	}
-	return rec.Result().Header
+	result := rec.Result()
+	if turn.trailer {
+		require.True(t, strings.HasPrefix(rec.Body.String(), ":\n\n"), rec.Body.String())
+		require.Empty(t, result.Header.Values(codexStateHeader))
+		require.Contains(t, result.Header.Values("Trailer"), codexStateHeader)
+		return result.Trailer
+	}
+	require.Empty(t, result.Trailer.Values(codexStateHeader))
+	return result.Header
 }
 
 func TestCodexOAuthMessagesTurnStateReplay(t *testing.T) {
@@ -199,14 +231,72 @@ func TestCodexOAuthChatCacheSessionIsolation(t *testing.T) {
 	require.Len(t, upstream.attempts, 3)
 	first, other, next := upstream.attempts[0], upstream.attempts[1], upstream.attempts[2]
 	require.Equal(t, []string{"client-state"}, other.headers.Values(codexStateHeader))
-	require.NotContains(t, next.headers.Values(codexStateHeader), "client-state")
+	require.Equal(t, []string{"state-1"}, next.headers.Values(codexStateHeader))
 	for _, attempt := range upstream.attempts {
 		require.Equal(t, first.account, attempt.account)
 		require.NoError(t, uuid.Validate(attempt.headers.Get("session_id")))
-		require.NoError(t, uuid.Validate(attempt.key))
+		require.Equal(t, attempt.key, attempt.headers.Get("session_id"))
 	}
 	require.Equal(t, first.key, next.key)
 	require.NotEqual(t, first.key, other.key)
 	require.Equal(t, first.headers.Get("session_id"), next.headers.Get("session_id"))
 	require.NotEqual(t, first.headers.Get("session_id"), other.headers.Get("session_id"))
+}
+
+func TestCodexOAuthChatTurnStateFailover(t *testing.T) {
+	const path = "/v1/chat/completions"
+	for _, tc := range []struct {
+		name            string
+		stream, trailer bool
+		conversation    string
+	}{
+		{"buffered", false, false, ""},
+		{"buffered-with-conversation", false, false, "client-conversation"},
+		{"stream", true, false, ""},
+		{"stream-with-conversation", true, false, "client-conversation"},
+		{"keepalive", true, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics, err := monitoring.NewOpsMetrics(prometheus.NewPedanticRegistry())
+			require.NoError(t, err)
+			upstream := &codexTurnUpstream{failAt: 3, metrics: metrics}
+			if tc.trailer {
+				upstream.keepaliveAt = 1
+			}
+			router := newCodexTurnRouter(t, upstream)
+			turn := codexTurnInput{session: "thread-a", conversation: tc.conversation, stream: tc.stream, trailer: tc.trailer}
+			first := postCodexTurn(t, router, path, turn)
+			require.Equal(t, []string{"state-1"}, first.Values(codexStateHeader))
+			turn.followup, turn.trailer = true, false
+			second := postCodexTurn(t, router, path, turn)
+			require.Equal(t, []string{"state-2"}, second.Values(codexStateHeader))
+			turn.state = second.Get(codexStateHeader)
+			last := postCodexTurn(t, router, path, turn)
+			require.Equal(t, []string{"state-4"}, last.Values(codexStateHeader))
+			require.Len(t, upstream.attempts, 4)
+			initial, replay, rejected, backup := upstream.attempts[0], upstream.attempts[1], upstream.attempts[2], upstream.attempts[3]
+			require.Empty(t, initial.headers.Values(codexStateHeader))
+			require.Equal(t, []string{"state-1"}, replay.headers.Values(codexStateHeader))
+			require.Equal(t, []string{"state-2"}, rejected.headers.Values(codexStateHeader))
+			require.Empty(t, backup.headers.Values(codexStateHeader))
+			require.Equal(t, initial.account, replay.account)
+			require.Equal(t, initial.account, rejected.account)
+			require.NotEqual(t, initial.account, backup.account)
+			require.Equal(t, initial.key, replay.key)
+			require.Equal(t, initial.key, rejected.key)
+			require.NotEqual(t, initial.key, backup.key)
+			for _, a := range upstream.attempts {
+				require.NoError(t, uuid.Validate(a.key))
+				require.Equal(t, []string{a.key}, a.headers.Values("session_id"))
+				if tc.conversation == "" {
+					require.Empty(t, a.headers.Values("conversation_id"))
+				} else {
+					require.Equal(t, []string{a.key}, a.headers.Values("conversation_id"))
+				}
+			}
+			for action, want := range map[string]int{"missing": 1, "replayed": 2, "stripped_mismatch": 1, "captured": 3} {
+				require.EqualValues(t, want, testutil.ToFloat64(metrics.CodexTurnStateEvents.WithLabelValues("chat", action)), action)
+			}
+		})
+	}
 }

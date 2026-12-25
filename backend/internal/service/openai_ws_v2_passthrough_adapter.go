@@ -854,6 +854,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 ) (returnErr error) {
 	// The same request context survives scheduler failover attempts. Clear any
 	// reverse mapping installed by the prior account before processing frames.
+	stageCodexFingerprintIDs(c, nil)
 	setCodexToolNameReverse(c, nil)
 	if s == nil {
 		return errors.New("service is nil")
@@ -887,6 +888,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	observeWire := turns.stream.rec != nil
 	defer func() { turns.finishResidual(returnErr) }()
 
+	s.stageOpenAIWSIngressSessionHash(c, firstClientMessage)
+	fpIDs := stageOpenAIWSFingerprint(c, account)
 	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(firstClientMessage, account)
 		if liteErr != nil {
@@ -987,7 +990,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, blocked.Message, blocked)
 	}
-	firstClientMessage = updatedFirst
+	firstClientMessage, fpErr := applyOpenAIWSFingerprint(updatedFirst, fpIDs)
+	if fpErr != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket fingerprint metadata", fpErr)
+	}
 
 	// 在 policy filter 之后再提取 service_tier / reasoning_effort 用于
 	// usage 上报：filter 命中时 service_tier 已经从 firstClientMessage 中删除，
@@ -1037,7 +1043,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
-	headers, _, buildHdrErr := s.buildOpenAIWSHeaders(
+	headers, sessionResolution, buildHdrErr := s.buildOpenAIWSHeaders(
 		ctx,
 		c,
 		account,
@@ -1074,10 +1080,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		observeForwardOps(func() { turns.attempt = turns.stream.rec.StartAttempt(account.Name) })
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+		recordOpenAICodexTurnStateEvent(turns.stream.ctx, c, sessionResolution.TurnStateAction)
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 		cancelDial()
 		if err == nil {
 			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
+			// The downstream WS is already upgraded. Record the minting
+			// account for future echoes without writing response headers or
+			// injecting the opaque state into the relay's data frames.
+			if upstreamConn != nil && extractOpenAICodexTurnState(handshakeHeaders) != "" {
+				s.noteOpenAICodexTurnStateProvenance(c, account)
+			}
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError
@@ -1324,6 +1337,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 			}
 			out, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, model, payload)
+			if fpIDs != nil && policyErr == nil && blocked == nil {
+				var fpErr error
+				out, fpErr = applyOpenAIWSFingerprint(out, fpIDs)
+				if fpErr != nil {
+					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket fingerprint metadata", fpErr)
+				}
+			}
 			// 多轮 passthrough usage：仅在成功（non-block / non-err）
 			// 的 response.create 帧上更新 usageMeta，使用
 			// filter 处理后的 payload，与首帧 policy-after-extract 语义

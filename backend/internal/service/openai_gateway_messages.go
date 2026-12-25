@@ -144,11 +144,15 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	compatReplayGuardEnabled := shouldAutoInjectPromptCacheKeyForCompat(upstreamModel)
 	compatContinuationEnabled := openAICompatContinuationEnabled(account, upstreamModel)
 	previousResponseID := ""
+	compatContinuationDisabled := false
 	if compatContinuationEnabled {
-		previousResponseID = s.getOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey)
+		// Read the ID and its disable flag from the same Redis snapshot.
+		session := s.openAICompatSession(ctx, c, account, promptCacheKey)
+		compatContinuationDisabled = session.ContinuationDisabled
+		if !compatContinuationDisabled {
+			previousResponseID = session.ResponseID
+		}
 	}
-	compatContinuationDisabled := compatContinuationEnabled &&
-		s.isOpenAICompatSessionContinuationDisabled(ctx, c, account, promptCacheKey)
 	compatTurnState := ""
 	// ChatGPT/Codex credentials rely on session_id + x-codex-turn-state; trimming to a
 	// sliding 12-message window makes the cached prefix stall at system/tools.
@@ -289,9 +293,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), apiKeyID, codexClientSessionID(c))
 		delete(reqBody, "prompt_cache_key")
-		if shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
-			compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
-		}
 		// OAuth codex transform forces stream=true upstream, so always use
 		// the streaming response handler regardless of what the client asked.
 		isStream = true
@@ -299,6 +300,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if err != nil {
 			return nil, fmt.Errorf("remarshal after codex transform: %w", err)
 		}
+	}
+
+	// An explicit cache key works even for models outside automatic key derivation.
+	useCompatTurnState := account.UsesOpenAICodexProtocol() && promptCacheKey != "" && account.Platform != PlatformGrok
+	if useCompatTurnState {
+		compatTurnState = s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
 	}
 
 	// For API key accounts (including OpenAI-compatible upstream gateways),
@@ -433,13 +440,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if account.UsesOpenAICodexProtocol() && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
 			req.Header.Del("conversation_id")
 		}
-		if compatTurnState != "" && req.Header.Get(openAICodexTurnStateHeader) == "" {
-			req.Header.Set(openAICodexTurnStateHeader, compatTurnState)
-			recordOpenAICodexTurnStateEvent(ctx, c, "replayed")
-		} else if account.Platform != PlatformGrok && account.UsesOpenAICodexProtocol() && promptCacheKey != "" &&
-			extractOpenAICodexTurnState(req.Header) == "" && extractOpenAICodexTurnState(c.Request.Header) == "" {
-			// 客户端回带或被守卫剥离的值已在 guardOpenAICodexTurnStateEcho 计数。
-			recordOpenAICodexTurnStateEvent(ctx, c, "missing")
+		if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
+			applyOpenAICompatTurnState(ctx, c, req.Header, compatTurnState)
 		}
 		return req, nil
 	}
@@ -575,13 +577,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.Header, resp.StatusCode)
 	}
 
-	if account.UsesOpenAICodexProtocol() && promptCacheKey != "" {
-		if turnState := extractOpenAICodexTurnState(resp.Header); turnState != "" {
-			s.bindOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey, turnState)
-			recordOpenAICodexTurnStateEvent(ctx, c, "captured")
-		}
-	}
-
 	consumeOpenAIBridgeResponse(ops)
 	// 9. Handle normal response
 	// Upstream is always streaming; choose response format based on client preference.
@@ -605,6 +600,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	// Propagate ServiceTier and ReasoningEffort to result for billing
 	if handleErr == nil && result != nil {
+		if useCompatTurnState {
+			if turnState := extractOpenAICodexTurnState(resp.Header); turnState != "" {
+				s.bindOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey, turnState)
+				recordOpenAICodexTurnStateEvent(ctx, c, "captured")
+			}
+		}
 		if compatContinuationEnabled && promptCacheKey != "" && result.ResponseID != "" {
 			s.bindOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey, result.ResponseID)
 		}

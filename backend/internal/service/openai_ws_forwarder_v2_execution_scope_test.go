@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
@@ -86,7 +87,10 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateBoundToExecutionScope(t *tes
 	c.Request.Header.Set(openAIWSTurnMetadataHeader, `{"session_id":"root-session","thread_id":"child-thread"}`)
 	c.Set("api_key", &APIKey{ID: 21, GroupID: &groupID})
 
-	result, err := svc.Forward(context.Background(), c, account, reqBody)
+	metrics := newTurnStateMetrics(t)
+	ctx, _ := monitoring.BeginGatewayRequest(c.Request.Context(), "/v1/responses", metrics)
+	c.Request = c.Request.WithContext(ctx)
+	result, err := svc.Forward(ctx, c, account, reqBody)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
@@ -102,6 +106,13 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateBoundToExecutionScope(t *tes
 	turnState, turnStateOnScope := store.GetSessionTurnState(groupID, scope)
 	require.True(t, turnStateOnScope, "turn state 应绑定到执行作用域")
 	require.Equal(t, "turn-state-from-upstream", turnState)
+	_, ok := getOpenAIWSAccountTurnState(store, groupID, scope, account.ID+1)
+	require.False(t, ok, "a different account cannot replay the saved handshake")
+	echo := http.Header{}
+	echo.Set(openAIWSTurnStateHeader, turnState)
+	svc.guardOpenAICodexTurnStateEcho(c, &Account{ID: account.ID + 1}, echo)
+	require.Empty(t, echo.Get(openAIWSTurnStateHeader), "WS handshake must register the minting account")
+	requireTurnStateEvents(t, metrics, "responses", map[string]int{"captured": 1, "stripped_mismatch": 1})
 }
 
 // Forward 在转发前会按账号 namespace 改写请求体里的 client_metadata，指纹 full 模式还会给每个

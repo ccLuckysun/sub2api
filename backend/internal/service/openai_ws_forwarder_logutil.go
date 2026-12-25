@@ -53,6 +53,7 @@ func hasOpenAIWSHeader(headers http.Header, key string) bool {
 }
 
 type openAIWSSessionHeaderResolution struct {
+	TurnStateAction    string
 	SessionID          string
 	ConversationID     string
 	SessionSource      string

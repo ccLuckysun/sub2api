@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -133,7 +134,8 @@ func (u *httpBridgeIsolationUpstream) DoWithTLS(req *http.Request, proxyURL stri
 
 func TestOpenAIWSHTTPBridgeSessionIsolationAcrossSameSessionHash(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	metrics := newTurnStateMetrics(t)
+	ctx, cancel := context.WithTimeout(monitoring.WithOpsTurnFactory(context.Background(), metrics, "/v1/responses"), 10*time.Second)
 	defer cancel()
 	cfg := &config.Config{}
 	cfg.Gateway.OpenAIWS.Enabled = true
@@ -240,6 +242,7 @@ func TestOpenAIWSHTTPBridgeSessionIsolationAcrossSameSessionHash(t *testing.T) {
 		{input: []string{"alpha", "call_alpha", "alpha-result"}, state: "turn-alpha"},
 		{input: []string{"beta", "call_beta", "beta-result"}, state: "turn-beta"},
 	}, requests)
+	requireTurnStateEvents(t, metrics, "responses", map[string]int{"missing": 2, "replayed": 2, "captured": 4})
 	gotState, ok := stateStore.GetSessionTurnState(groupID, seedHash)
 	require.True(t, ok)
 	require.Equal(t, "sentinel-turn-state", gotState)

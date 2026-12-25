@@ -138,6 +138,21 @@ func (s *openAIAccountModelTransientState) recordSuccess(accountID int64, model 
 	s.mu.Unlock()
 }
 
+func (s *openAIAccountModelTransientState) applyShared(key openAIAccountModelKey, v OpenAICircuitState, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v.Failures == 0 {
+		delete(s.entries, key)
+		return
+	}
+	if _, exists := s.entries[key]; !exists {
+		s.evictOldestLocked()
+	}
+	s.entries[key] = openAIAccountModelTransientEntry{
+		failureStreak: v.Failures, lastFailure: v.LastFailure, blockUntil: v.BlockUntil, lastTouched: now,
+	}
+}
+
 func (s *openAIAccountModelTransientState) isBlocked(accountID int64, model string, now time.Time) bool {
 	key, ok := openAIAccountModelTransientKey(accountID, model)
 	if s == nil || !ok {

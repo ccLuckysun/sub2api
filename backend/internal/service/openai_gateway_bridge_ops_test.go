@@ -88,6 +88,34 @@ func TestOpenAIRecordUsagePromptCacheMetrics(t *testing.T) {
 	require.EqualValues(t, 1, testutil.ToFloat64(m.HotCacheMiss.WithLabelValues("chat", "codex", "low_prefix")))
 }
 
+func newTurnStateMetrics(t *testing.T) *monitoring.OpsMetrics {
+	t.Helper()
+	m, err := monitoring.NewOpsMetrics(prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	return m
+}
+
+func requireTurnStateEvents(t *testing.T, m *monitoring.OpsMetrics, endpoint string, expected map[string]int) {
+	t.Helper()
+	for _, action := range []string{"captured", "missing", "replayed", "stripped_mismatch"} {
+		require.EqualValues(t, expected[action], testutil.ToFloat64(m.CodexTurnStateEvents.WithLabelValues(endpoint, action)), action)
+	}
+}
+
+func TestOpenAIWSHandshakeTurnStateMetrics(t *testing.T) {
+	m := newTurnStateMetrics(t)
+	ctx, _ := monitoring.BeginGatewayRequest(t.Context(), "/v1/responses", m)
+	headers := http.Header{}
+	headers.Set(openAIWSTurnStateHeader, "private-handshake")
+	lease := &openAIWSConnLease{conn: &openAIWSConn{handshakeHeaders: headers}}
+	recordOpenAIWSHandshakeTurnState(ctx, nil, "missing", lease, nil)
+	lease.reused = true
+	recordOpenAIWSHandshakeTurnState(ctx, nil, "replayed", lease, nil)
+	recordOpenAIWSHandshakeTurnState(ctx, nil, "replayed", nil, context.DeadlineExceeded)
+	recordOpenAIWSHandshakeTurnState(ctx, nil, "stripped_mismatch", nil, &openAIWSDialError{ResponseHeaders: headers})
+	requireTurnStateEvents(t, m, "responses", map[string]int{"missing": 1, "captured": 1, "stripped_mismatch": 1})
+}
+
 func TestOpenAICodexTurnStateMetrics(t *testing.T) {
 	m, err := monitoring.NewOpsMetrics(prometheus.NewPedanticRegistry())
 	require.NoError(t, err)

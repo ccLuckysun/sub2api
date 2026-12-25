@@ -919,6 +919,16 @@ func (s *OpenAIGatewayService) isOpenAIWSFallbackCooling(accountID int64) bool {
 	if cooldown <= 0 {
 		return false
 	}
+	if until, ok := readOpenAIRuntime(s, func(ctx context.Context, cache OpenAIRuntimeCache) (time.Time, error) {
+		return cache.GetOpenAIWSFallback(ctx, accountID)
+	}); ok {
+		if !time.Now().Before(until) {
+			s.openaiWSFallbackUntil.Delete(accountID)
+			return false
+		}
+		s.openaiWSFallbackUntil.Store(accountID, until)
+		return true
+	}
 	rawUntil, ok := s.openaiWSFallbackUntil.Load(accountID)
 	if !ok || rawUntil == nil {
 		return false
@@ -943,7 +953,13 @@ func (s *OpenAIGatewayService) markOpenAIWSFallbackCooling(accountID int64, _ st
 	if cooldown <= 0 {
 		return
 	}
-	s.openaiWSFallbackUntil.Store(accountID, time.Now().Add(cooldown))
+	until := time.Now().Add(cooldown)
+	s.openaiWSFallbackUntil.Store(accountID, until)
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		_ = cache.SetOpenAIWSFallback(ctx, accountID, until, cooldown)
+	}
 }
 
 func (s *OpenAIGatewayService) clearOpenAIWSFallbackCooling(accountID int64) {
@@ -951,4 +967,9 @@ func (s *OpenAIGatewayService) clearOpenAIWSFallbackCooling(accountID int64) {
 		return
 	}
 	s.openaiWSFallbackUntil.Delete(accountID)
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		_ = cache.DeleteOpenAIWSFallback(ctx, accountID)
+	}
 }

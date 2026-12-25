@@ -16,6 +16,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -100,6 +101,11 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
 }
 
+func (s *OpenAIGatewayService) chatCompletionsIsCodexCLI(c *gin.Context) bool {
+	return openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator")) ||
+		(s.cfg != nil && s.cfg.Gateway.ForceCodexCLI)
+}
+
 func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	ctx context.Context,
 	c *gin.Context,
@@ -114,6 +120,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		defer func() { finishOpenAIBridgeOps(ops, opsResult, opsErr) }()
 	}
 
+	// A failover reuses c, including when the new route exits early.
+	stageCodexFingerprintIDs(c, nil)
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -301,6 +309,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
+	isCodexCLI := s.chatCompletionsIsCodexCLI(c)
+	var fpIDs *codexFingerprintIDs
+	var codexSessionID string
 	if account.UsesOpenAICodexProtocol() {
 		var reqBody map[string]any
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
@@ -308,6 +319,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		isJSONObjectFormat := strings.EqualFold(strings.TrimSpace(gjson.GetBytes(responsesBody, "text.format.type").String()), "json_object")
 		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
+			IsCodexCLI:                          isCodexCLI,
 			SkipDefaultInstructions:             !isResponsesShape,
 			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
 		})
@@ -324,10 +336,33 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		if codexResult.PromptCacheKey != "" {
 			promptCacheKey = codexResult.PromptCacheKey
-		} else if promptCacheKey != "" {
+		}
+		// Keep the original key for turn-state lookup and retries. Only the
+		// outbound body and headers use the credential-scoped UUID.
+		if promptCacheKey != "" {
 			reqBody["prompt_cache_key"] = promptCacheKey
 		}
-		applyCodexAccountIdentityClientMetadataMap(reqBody, codexAccountIdentitySource(c, account), getAPIKeyIDFromContext(c), codexClientSessionID(c))
+		source := codexAccountIdentitySource(c, account)
+		apiKeyID := getAPIKeyIDFromContext(c)
+		applyCodexClientMetadata(reqBody, account)
+		applyCodexAccountIdentityClientMetadataMap(reqBody, source, apiKeyID, codexClientSessionID(c))
+		fpIDs = resolveCodexFingerprintIDsFromRequest(account, c.Request.Header)
+		applyCodexFingerprintClientMetadata(reqBody, fpIDs)
+		if fpIDs != nil && fpIDs.sessionID != "" {
+			// Chat has no native client_metadata.session_id from which the
+			// Responses transform could infer the default session cache key.
+			reqBody["prompt_cache_key"] = fpIDs.sessionID
+		} else if promptCacheKey != "" && codexAccountIdentityNamespace(source) == "" {
+			// Legacy credentials without a namespace retain tenant isolation.
+			reqBody["prompt_cache_key"] = generateSessionUUID(isolateOpenAISessionID(apiKeyID, promptCacheKey))
+		}
+		codexSessionID = firstNonEmptyString(reqBody["prompt_cache_key"])
+		if fpIDs != nil && fpIDs.mode == codexFingerprintDevice && codexSessionID != "" {
+			// Device mode supplies installation metadata but no session ID.
+			if metadata, ok := reqBody["client_metadata"].(map[string]any); ok {
+				metadata["session_id"] = codexSessionID
+			}
+		}
 		responsesBody, err = json.Marshal(reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("remarshal after codex transform: %w", err)
@@ -401,6 +436,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	// Scope the final key to this bridge attempt. Both the outbound guard
+	// and the response commit use it, even for clients without session headers.
+	if account.UsesOpenAICodexProtocol() && promptCacheKey != "" {
+		c.Set(openAIChatTurnStateKey, promptCacheKey)
+		defer c.Set(openAIChatTurnStateKey, "")
+	}
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, responsesBody)
 	var (
 		resp              *http.Response
@@ -422,14 +463,35 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if clientStream {
 			upstreamCtx, attemptCancel = context.WithCancel(upstreamCtx)
 		}
-		upstreamReq, buildErr := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
+		// A rejected-field retry reuses this turn's body and fingerprint.
+		// Always overwrite the snapshot, including nil for off/API key.
+		stageCodexFingerprintIDs(c, fpIDs)
+		upstreamReq, buildErr := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, isCodexCLI)
 		releaseUpstreamCtx()
 		if buildErr != nil {
 			attemptCancel()
 			return nil, fmt.Errorf("build upstream request: %w", buildErr)
 		}
 
-		if promptCacheKey != "" {
+		if account.UsesOpenAICodexProtocol() {
+			if codexSessionID != "" {
+				upstreamReq.Header.Set("session_id", codexSessionID)
+				if upstreamReq.Header.Get("session-id") != "" || strings.TrimSpace(c.GetHeader("session-id")) != "" {
+					upstreamReq.Header.Set("session-id", codexSessionID)
+				}
+				if strings.TrimSpace(c.GetHeader("conversation_id")) != "" {
+					upstreamReq.Header.Set("conversation_id", codexSessionID)
+				} else {
+					upstreamReq.Header.Del("conversation_id")
+				}
+			}
+			// buildUpstreamRequest has already stripped known cross-account
+			// echoes. Only fill a missing header from this account's binding.
+			if promptCacheKey != "" && extractOpenAICodexTurnState(upstreamReq.Header) == "" {
+				state := s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
+				applyOpenAICompatTurnState(ctx, c, upstreamReq.Header, state)
+			}
+		} else if promptCacheKey != "" {
 			apiKeyID := getAPIKeyIDFromContext(c)
 			sessionKey := promptCacheKey
 			if !compatPromptCacheTenantIsolated {
@@ -881,6 +943,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	// writeContentType 仅在头不存在时才设置，无法覆盖。这里显式 Set 强制改回 JSON，
 	// 否则下游"看头判流式"的中间层（如 new-api）会把本应聚合的 JSON 当成 SSE 处理。
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	s.commitChatTurnState(c, account, resp.Header)
 	c.JSON(http.StatusOK, chatResp)
 
 	result := &OpenAIForwardResult{
@@ -961,7 +1024,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	requestBodyLen int,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
-	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
+	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header, func() {
+		s.commitChatTurnState(c, account, resp.Header)
+	})
 
 	state := apicompat.NewResponsesEventToChatState()
 	state.Model = originalModel
@@ -1090,7 +1155,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				})
 				if !clientDisconnected {
 					// 被 refusal 检测扣留的 pendingSSE 有意丢弃——cyber 拦截优先于部分内容下发。
-					writeStreamHeaders()
+					setSSEHeaders(c)
 					clientMsg := msg
 					if clientMsg == "" {
 						clientMsg = "Request blocked by upstream cyber-security policy"
@@ -1496,7 +1561,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			// pre-output failover checks ignore heartbeat-only writes.
 			if clientOutputStarted {
 				writeStreamHeaders()
-			} else {
+			} else if !c.Writer.Written() {
+				if account.UsesOpenAICodexProtocol() && !account.IsGrok() {
+					c.Writer.Header().Add("Trailer", http.CanonicalHeaderKey(openAICodexTurnStateHeader))
+				}
 				setSSEHeaders(c)
 			}
 			n, err := fmt.Fprint(c.Writer, ":\n\n")

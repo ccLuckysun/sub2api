@@ -52,9 +52,8 @@ type openAIProxyStreamCircuitKey struct {
 	proxyID   int64
 }
 
-// openAIProxyStreamCircuit is an in-process, account+proxy keyed circuit. It
-// is intentionally bounded and ephemeral: a restart clears observations,
-// while a tripped entry expires automatically after its TTL.
+// openAIProxyStreamCircuit is the bounded local fallback for account+proxy
+// failures. Shared hits also populate it for the scheduler's fail-open pass.
 type openAIProxyStreamCircuit struct {
 	mu       sync.Mutex
 	settings openAIProxyStreamCircuitSettings
@@ -174,6 +173,21 @@ func (c *openAIProxyStreamCircuit) recordSuccess(key openAIProxyStreamCircuitKey
 	return true
 }
 
+func (c *openAIProxyStreamCircuit) applyShared(key openAIProxyStreamCircuitKey, v OpenAICircuitState, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v.Failures == 0 || (!v.BlockUntil.IsZero() && !now.Before(v.BlockUntil)) {
+		delete(c.entries, key)
+		return
+	}
+	if _, exists := c.entries[key]; !exists {
+		c.ensureCapacityLocked(now)
+	}
+	c.entries[key] = openAIProxyStreamCircuitEntry{
+		failureCount: v.Failures, windowStart: v.WindowStart, lastFailureAt: v.LastFailure, blockedUntil: v.BlockUntil, lastTouched: now,
+	}
+}
+
 func (c *openAIProxyStreamCircuit) isBlocked(key openAIProxyStreamCircuitKey, now time.Time) bool {
 	if c == nil || c.settings.disabled || key.accountID <= 0 || key.proxyID <= 0 {
 		return false
@@ -255,8 +269,7 @@ func (s *OpenAIGatewayService) recordOpenAIProxyStreamDisconnect(account *Accoun
 	if !ok || streamErr == nil || errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
 		return
 	}
-	circuit := s.getOpenAIProxyStreamCircuit()
-	tripped, until := circuit.recordFailure(key, time.Now())
+	tripped, until := s.recordOpenAIProxyStreamFailure(key, time.Now())
 	if !tripped {
 		return
 	}
@@ -270,13 +283,36 @@ func (s *OpenAIGatewayService) recordOpenAIProxyStreamDisconnect(account *Accoun
 	)
 }
 
+func (s *OpenAIGatewayService) recordOpenAIProxyStreamFailure(key openAIProxyStreamCircuitKey, now time.Time) (bool, time.Time) {
+	circuit := s.getOpenAIProxyStreamCircuit()
+	if circuit == nil || circuit.settings.disabled {
+		return false, time.Time{}
+	}
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		settings := circuit.settings
+		failure := OpenAIProxyFailure{At: now, Threshold: settings.failureThreshold, Window: settings.failureWindow, Collapse: settings.collapseInterval, Quarantine: settings.quarantineTTL}
+		if v, err := cache.OpenAIProxyStream(ctx, key.accountID, key.proxyID, &failure); err == nil {
+			circuit.applyShared(key, v, now)
+			return v.Tripped, v.BlockUntil
+		}
+	}
+	return circuit.recordFailure(key, now)
+}
+
 func (s *OpenAIGatewayService) clearOpenAIProxyStreamDisconnect(account *Account) {
 	key, ok := openAIProxyStreamCircuitKeyForAccount(account)
 	if !ok {
 		return
 	}
-	if circuit := s.getOpenAIProxyStreamCircuit(); circuit != nil {
+	if circuit := s.getOpenAIProxyStreamCircuit(); circuit != nil && !circuit.settings.disabled {
 		circuit.recordSuccess(key)
+		if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+			ctx, cancel := openAIRuntimeContext()
+			defer cancel()
+			_ = cache.DeleteOpenAIProxyStream(ctx, key.accountID, key.proxyID)
+		}
 	}
 }
 
@@ -307,7 +343,17 @@ func (s *OpenAIGatewayService) isOpenAIProxyStreamQuarantined(ctx context.Contex
 		return false
 	}
 	circuit := s.getOpenAIProxyStreamCircuit()
-	return circuit != nil && circuit.isBlocked(key, time.Now())
+	if circuit == nil || circuit.settings.disabled {
+		return false
+	}
+	if v, ok := readOpenAIRuntime(s, func(cacheCtx context.Context, cache OpenAIRuntimeCache) (OpenAICircuitState, error) {
+		return cache.OpenAIProxyStream(cacheCtx, key.accountID, key.proxyID, nil)
+	}); ok {
+		now := time.Now()
+		circuit.applyShared(key, v, now)
+		return now.Before(v.BlockUntil)
+	}
+	return circuit.isBlocked(key, time.Now())
 }
 
 // logOpenAIProxyStreamQuarantineFailOpen emits a rate-limited warning when a
