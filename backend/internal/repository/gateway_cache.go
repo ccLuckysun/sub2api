@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -257,11 +258,18 @@ var _ service.GatewayStickySessionRollbackCache = (*gatewayCache)(nil)
 var _ service.OpenAICompatSessionCache = (*gatewayCache)(nil)
 var _ service.OpenAICodexTurnStateCache = (*gatewayCache)(nil)
 var _ service.OpenAIWSTurnStateCache = (*gatewayCache)(nil)
+var _ service.DigestSessionCache = (*gatewayCache)(nil)
+var _ service.OpenAIInvalidEncryptedCache = (*gatewayCache)(nil)
+var _ service.OpenAIRuntimeCache = (*gatewayCache)(nil)
 
 // Session seeds may contain raw client identifiers and prompt cache keys.
 func openAITurnKey(namespace, seed string) string {
 	sum := sha256.Sum256([]byte(seed))
-	return "openai:" + namespace + ":" + hex.EncodeToString(sum[:])
+	return openAITurnDigestKey(namespace, sum[:])
+}
+
+func openAITurnDigestKey(namespace string, sum []byte) string {
+	return "openai:" + namespace + ":" + hex.EncodeToString(sum)
 }
 
 // go-redis can ignore context deadlines for socket I/O. Bound those waits
@@ -381,6 +389,408 @@ func (c *gatewayCache) DeleteOpenAIWSTurnState(ctx context.Context, key string) 
 		return err
 	}
 	return client.Del(ctx, openAITurnKey("ws-turn", key)).Err()
+}
+
+// Advance only this session. Another node may already have rebound the prefix.
+var advanceDigestSessionScript = redis.NewScript(`
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+if redis.call('GET', KEYS[2]) == ARGV[1] then redis.call('DEL', KEYS[2]) end
+return 1
+`)
+
+func (c *gatewayCache) SetDigestSession(ctx context.Context, namespace, chain, oldChain, sessionID string, accountID int64, ttl time.Duration) error {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return err
+	}
+	seed := namespace + "\x00"
+	key := openAITurnKey("digest", seed+chain)
+	value := strconv.FormatInt(accountID, 10) + ":" + sessionID
+	if oldChain == "" || oldChain == chain {
+		return client.Set(ctx, key, value, ttl).Err()
+	}
+	return advanceDigestSessionScript.Run(ctx, client, []string{key, openAITurnKey("digest", seed+oldChain)}, value, max(1, ttl.Milliseconds())).Err()
+}
+
+// Probe longest first and read only the winning value and its remaining TTL.
+var findDigestSessionScript = redis.NewScript(`
+for i = #KEYS, 1, -1 do
+  local value = redis.call('GET', KEYS[i])
+  if value then
+    return {tostring(i), value, tostring(redis.call('PTTL', KEYS[i]))}
+  end
+end
+return {}
+`)
+
+func (c *gatewayCache) FindDigestSession(ctx context.Context, namespace, chain string) (string, int64, string, time.Duration, error) {
+	// Match the local message boundaries. Incremental SHA-256 avoids hashing
+	// the entire transcript again at each separator in a long conversation.
+	type prefix struct {
+		sum [sha256.Size]byte
+		end int
+	}
+	prefixes := make([]prefix, 0, strings.Count(chain, "-")+1)
+	h := sha256.New()
+	h.Write([]byte(namespace + "\x00"))
+	start := 0
+	for end := 0; end <= len(chain); end++ {
+		if end != len(chain) && chain[end] != '-' {
+			continue
+		}
+		h.Write([]byte(chain[start:end]))
+		p := prefix{end: end}
+		h.Sum(p.sum[:0])
+		prefixes = append(prefixes, p)
+		start = end // Include the separator in the next prefix.
+	}
+
+	// Cap each Lua invocation and share one deadline across all batches.
+	const batchSize = 256
+	for len(prefixes) > 0 {
+		client, err := c.openAITurnClient(ctx)
+		if err != nil {
+			return "", 0, "", 0, err
+		}
+		offset := max(0, len(prefixes)-batchSize)
+		batch := prefixes[offset:]
+		keys := make([]string, len(batch))
+		for i := range batch {
+			keys[i] = openAITurnDigestKey("digest", batch[i].sum[:])
+		}
+		result, err := findDigestSessionScript.Run(ctx, client, keys).StringSlice()
+		if err != nil {
+			return "", 0, "", 0, err
+		}
+		if len(result) == 0 {
+			prefixes = prefixes[:offset]
+			continue
+		}
+		i, err := strconv.Atoi(result[0])
+		if err != nil || i < 1 || i > len(batch) || len(result) != 3 {
+			return "", 0, "", 0, errors.New("invalid digest prefix result")
+		}
+		account, id, ok := strings.Cut(result[1], ":")
+		accountID, err := strconv.ParseInt(account, 10, 64)
+		if !ok || err != nil {
+			return "", 0, "", 0, errors.New("invalid digest session")
+		}
+		ms, err := strconv.ParseInt(result[2], 10, 64)
+		return id, accountID, chain[:batch[i-1].end], time.Duration(ms) * time.Millisecond, err
+	}
+	return "", 0, "", 0, nil
+}
+
+// Keep concurrent marks additive and enforce the same per-session bound
+// across nodes, even when each writer has observed a different local set.
+var markInvalidEncryptedScript = redis.NewScript(`
+local size = redis.call('SCARD', KEYS[1])
+local limit = tonumber(ARGV[2])
+for i = 3, #ARGV do
+  if size >= limit then break end
+  size = size + redis.call('SADD', KEYS[1], ARGV[i])
+end
+return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+`)
+
+func (c *gatewayCache) MarkOpenAIInvalidEncrypted(ctx context.Context, key string, digests []string, limit int, ttl time.Duration) error {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return err
+	}
+	args := make([]any, 0, 2+len(digests))
+	args = append(args, ttl.Milliseconds(), limit)
+	for _, digest := range digests {
+		args = append(args, digest)
+	}
+	return markInvalidEncryptedScript.Run(ctx, client, []string{openAITurnKey("invalid-encrypted", key)}, args...).Err()
+}
+
+func (c *gatewayCache) GetOpenAIInvalidEncrypted(ctx context.Context, key string) ([]string, time.Duration, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	k := openAITurnKey("invalid-encrypted", key)
+	pipe := client.TxPipeline()
+	members := pipe.SMembers(ctx, k)
+	ttl := pipe.PTTL(ctx, k)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, 0, err
+	}
+	return members.Val(), ttl.Val(), nil
+}
+
+func openAIAccountKey(namespace string, id int64) string {
+	return openAITurnKey(namespace, strconv.FormatInt(id, 10))
+}
+
+func (c *gatewayCache) deleteOpenAIRuntime(ctx context.Context, keys ...string) error {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return err
+	}
+	return client.Del(ctx, keys...).Err()
+}
+
+// A shorter update still advances the version. A recovery based on a stale
+// snapshot must not clear a later report, even with an identical deadline.
+var extendOpenAIAccountBlockScript = redis.NewScript(`
+local current = redis.call('HGET', KEYS[1], 'until')
+if not current or tonumber(current) < tonumber(ARGV[1]) then
+  current = ARGV[1]
+  redis.call('HSET', KEYS[1], 'until', current)
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+redis.call('HSET', KEYS[1], 'version', ARGV[3])
+return current
+`)
+
+func (c *gatewayCache) ExtendOpenAIAccountBlock(ctx context.Context, accountID int64, until time.Time) (service.OpenAIAccountBlock, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return service.OpenAIAccountBlock{}, err
+	}
+	version := rand.Text()
+	key := openAIAccountKey("runtime-block", accountID)
+	ms, err := extendOpenAIAccountBlockScript.Run(ctx, client, []string{key}, until.UnixMilli(), max(1, time.Until(until).Milliseconds()), version).Int64()
+	return service.OpenAIAccountBlock{Until: time.UnixMilli(ms), Version: version}, err
+}
+
+func (c *gatewayCache) GetOpenAIAccountBlock(ctx context.Context, accountID int64) (service.OpenAIAccountBlock, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return service.OpenAIAccountBlock{}, err
+	}
+	fields, err := client.HGetAll(ctx, openAIAccountKey("runtime-block", accountID)).Result()
+	if err != nil || len(fields) == 0 {
+		return service.OpenAIAccountBlock{}, err
+	}
+	ms, err := strconv.ParseInt(fields["until"], 10, 64)
+	if err != nil || fields["version"] == "" {
+		return service.OpenAIAccountBlock{}, errors.New("invalid account block")
+	}
+	return service.OpenAIAccountBlock{Until: time.UnixMilli(ms), Version: fields["version"]}, nil
+}
+
+var clearOpenAIAccountBlockScript = redis.NewScript(`
+if ARGV[1] ~= '' and redis.call('HGET', KEYS[1], 'version') ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+return 1
+`)
+
+func (c *gatewayCache) ClearOpenAIAccountBlock(ctx context.Context, accountID int64, version string) (bool, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return false, err
+	}
+	keys := []string{openAIAccountKey("runtime-block", accountID), openAIAccountKey("oauth429-retry", accountID), openAIAccountKey("oauth429-exhausted", accountID)}
+	n, err := clearOpenAIAccountBlockScript.Run(ctx, client, keys, version).Int()
+	return n == 1, err
+}
+
+// The retry lease lasts exactly one window. A short tail covers the final
+// in-flight attempt: the first 429 just after expiry must park the account
+// instead of silently granting another full window on a different node.
+var claimOpenAIOAuth429RetryScript = redis.NewScript(`
+local start = redis.call('GET', KEYS[1])
+if start then return start end
+if redis.call('EXISTS', KEYS[2]) == 1 then return ARGV[4] end
+redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])
+redis.call('SET', KEYS[2], '1', 'PX', ARGV[3])
+return ARGV[1]
+`)
+
+func (c *gatewayCache) OpenAIOAuth429RetryStart(ctx context.Context, accountID int64, start time.Time, window, grace time.Duration) (time.Time, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	key := openAIAccountKey("oauth429-retry", accountID)
+	var ms int64
+	if start.IsZero() {
+		ms, err = client.Get(ctx, key).Int64()
+		if errors.Is(err, redis.Nil) {
+			return time.Time{}, nil
+		}
+	} else {
+		keys := []string{key, openAIAccountKey("oauth429-exhausted", accountID)}
+		ms, err = claimOpenAIOAuth429RetryScript.Run(ctx, client, keys, start.UnixMilli(), window.Milliseconds(), (window + grace).Milliseconds(), start.Add(-window).UnixMilli()).Int64()
+	}
+	return time.UnixMilli(ms), err
+}
+
+func (c *gatewayCache) DeleteOpenAIOAuth429Retry(ctx context.Context, accountID int64) error {
+	return c.deleteOpenAIRuntime(ctx, openAIAccountKey("oauth429-retry", accountID), openAIAccountKey("oauth429-exhausted", accountID))
+}
+
+var incrementOpenAIOAuth429Script = redis.NewScript(`
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+return {n, redis.call('PTTL', KEYS[1])}
+`)
+
+func (c *gatewayCache) IncrementOpenAIOAuth429(ctx context.Context, window time.Duration) (int64, time.Duration, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	v, err := incrementOpenAIOAuth429Script.Run(ctx, client, []string{openAITurnKey("oauth429-storm", "global")}, window.Milliseconds()).Int64Slice()
+	if err != nil {
+		return 0, 0, err
+	}
+	return v[0], time.Duration(v[1]) * time.Millisecond, nil
+}
+
+func (c *gatewayCache) SetOpenAIWSFallback(ctx context.Context, accountID int64, until time.Time, ttl time.Duration) error {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return err
+	}
+	return client.Set(ctx, openAIAccountKey("ws-fallback", accountID), until.UnixMilli(), ttl).Err()
+}
+
+func (c *gatewayCache) GetOpenAIWSFallback(ctx context.Context, accountID int64) (time.Time, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	ms, err := client.Get(ctx, openAIAccountKey("ws-fallback", accountID)).Int64()
+	if errors.Is(err, redis.Nil) {
+		return time.Time{}, nil
+	}
+	return time.UnixMilli(ms), err
+}
+
+func (c *gatewayCache) DeleteOpenAIWSFallback(ctx context.Context, accountID int64) error {
+	return c.deleteOpenAIRuntime(ctx, openAIAccountKey("ws-fallback", accountID))
+}
+
+// Both scripts return {count, window start, last failure, block until, tripped}
+// in milliseconds. Read-only probes never extend the lifetime of an entry.
+var openAIModelTransientScript = redis.NewScript(`
+local v = redis.call('HMGET', KEYS[1], 'streak', 'last_failure', 'block_until')
+local streak, last, blocked = tonumber(v[1]) or 0, tonumber(v[2]) or 0, tonumber(v[3]) or 0
+if #ARGV == 0 then return {streak, 0, last, blocked, 0} end
+-- Match the local breaker on clock rollback. Success still deletes the key.
+local now, ttl = tonumber(ARGV[1]), tonumber(ARGV[2])
+if now < last or now - last >= ttl then streak = 0 end
+streak = streak + 1
+blocked = 0
+if streak >= 3 then blocked = now + tonumber(ARGV[4])
+elseif streak == 2 then blocked = now + tonumber(ARGV[3]) end
+redis.call('HSET', KEYS[1], 'streak', streak, 'last_failure', now, 'block_until', blocked)
+redis.call('PEXPIRE', KEYS[1], ttl)
+return {streak, 0, now, blocked, 0}
+`)
+
+// Scores use Redis time so all nodes agree on expiry. The index expires
+// with its longest lease even when there are no further scheduler probes.
+var activeProxyQuarantinesKey = openAITurnKey("proxy-quarantine", "active")
+
+const proxyQuarantineClock = `
+local clock = redis.call('TIME')
+local redisNow = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+`
+
+var openAIProxyStreamScript = redis.NewScript(`
+local v = redis.call('HMGET', KEYS[1], 'count', 'window', 'last_failure', 'block_until')
+local n, started = tonumber(v[1]) or 0, tonumber(v[2]) or 0
+local last, blocked = tonumber(v[3]) or 0, tonumber(v[4]) or 0
+if #ARGV == 0 then return {n, started, last, blocked, 0} end
+local now, threshold = math.max(tonumber(ARGV[1]), last), tonumber(ARGV[2])
+local window, collapse, quarantine = tonumber(ARGV[3]), tonumber(ARGV[4]), tonumber(ARGV[5])
+if now < blocked then return {n, started, last, blocked, 0} end
+if blocked > 0 or now - started > window or n == 0 then
+  n, started, blocked = 0, now, 0
+end
+if last > 0 and now - last < collapse then return {n, started, last, blocked, 0} end
+n = n + 1
+local tripped, ttl = 0, math.max(window - (now - started) + 1, collapse)
+if n >= threshold then
+  tripped, blocked, ttl = 1, now + quarantine, quarantine
+  ` + proxyQuarantineClock + `
+  redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', redisNow)
+  redis.call('ZADD', KEYS[2], redisNow + ttl, KEYS[1])
+  if redis.call('PTTL', KEYS[2]) < ttl then redis.call('PEXPIRE', KEYS[2], ttl) end
+end
+redis.call('HSET', KEYS[1], 'count', n, 'window', started, 'last_failure', now, 'block_until', blocked)
+redis.call('PEXPIRE', KEYS[1], ttl)
+return {n, started, now, blocked, tripped}
+`)
+
+func (c *gatewayCache) openAICircuit(ctx context.Context, script *redis.Script, keys []string, args ...any) (service.OpenAICircuitState, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return service.OpenAICircuitState{}, err
+	}
+	v, err := script.Run(ctx, client, keys, args...).Int64Slice()
+	if err != nil {
+		return service.OpenAICircuitState{}, err
+	}
+	fromMillis := func(ms int64) time.Time {
+		if ms == 0 {
+			return time.Time{}
+		}
+		return time.UnixMilli(ms)
+	}
+	return service.OpenAICircuitState{Failures: int(v[0]), WindowStart: fromMillis(v[1]), LastFailure: fromMillis(v[2]), BlockUntil: fromMillis(v[3]), Tripped: v[4] == 1}, nil
+}
+
+func openAIModelTransientKey(accountID int64, model string) string {
+	return openAITurnKey("model-transient", strconv.FormatInt(accountID, 10)+"\x00"+model)
+}
+
+func (c *gatewayCache) OpenAIModelTransient(ctx context.Context, accountID int64, model string, failure *service.OpenAIModelFailure) (service.OpenAICircuitState, error) {
+	var args []any
+	if failure != nil {
+		args = []any{failure.At.UnixMilli(), failure.StreakTTL.Milliseconds(), failure.ShortCooldown.Milliseconds(), failure.LongCooldown.Milliseconds()}
+	}
+	return c.openAICircuit(ctx, openAIModelTransientScript, []string{openAIModelTransientKey(accountID, model)}, args...)
+}
+
+func (c *gatewayCache) DeleteOpenAIModelTransient(ctx context.Context, accountID int64, model string) error {
+	return c.deleteOpenAIRuntime(ctx, openAIModelTransientKey(accountID, model))
+}
+
+func openAIProxyCircuitKey(accountID, proxyID int64) string {
+	return openAITurnKey("proxy-stream", fmt.Sprintf("%d:%d", accountID, proxyID))
+}
+
+func (c *gatewayCache) OpenAIProxyStream(ctx context.Context, accountID, proxyID int64, failure *service.OpenAIProxyFailure) (service.OpenAICircuitState, error) {
+	var args []any
+	if failure != nil {
+		args = []any{failure.At.UnixMilli(), failure.Threshold, failure.Window.Milliseconds(), failure.Collapse.Milliseconds(), failure.Quarantine.Milliseconds()}
+	}
+	return c.openAICircuit(ctx, openAIProxyStreamScript, []string{openAIProxyCircuitKey(accountID, proxyID), activeProxyQuarantinesKey}, args...)
+}
+
+func (c *gatewayCache) DeleteOpenAIProxyStream(ctx context.Context, accountID, proxyID int64) error {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return err
+	}
+	key := openAIProxyCircuitKey(accountID, proxyID)
+	pipe := client.TxPipeline()
+	pipe.Del(ctx, key)
+	pipe.ZRem(ctx, activeProxyQuarantinesKey, key)
+	_, err = pipe.Exec(ctx)
+	return err
+}
+
+var activeProxyQuarantinesScript = redis.NewScript(proxyQuarantineClock + `
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', redisNow)
+return redis.call('ZCARD', KEYS[1])
+`)
+
+func (c *gatewayCache) ActiveOpenAIProxyQuarantines(ctx context.Context) (int, error) {
+	client, err := c.openAITurnClient(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return activeProxyQuarantinesScript.Run(ctx, client, []string{activeProxyQuarantinesKey}).Int()
 }
 
 const (

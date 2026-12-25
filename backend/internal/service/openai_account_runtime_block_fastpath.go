@@ -266,13 +266,13 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	} else if s.rateLimitService != nil {
 		cooldown, ok := s.rateLimitService.get429FallbackCooldown(ctx, account)
 		if !ok || cooldown <= 0 {
-			s.openaiOAuth429RetryStartedAt.Delete(account.ID)
+			s.clearOpenAIOAuth429Retry(account.ID)
 			return
 		}
 		cooldownUntil = now.Add(cooldown)
 	}
 	s.BlockAccountScheduling(account, cooldownUntil, "429")
-	s.openaiOAuth429RetryStartedAt.Delete(account.ID)
+	s.clearOpenAIOAuth429Retry(account.ID)
 }
 
 func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccount(account *Account, statusCode int, shouldDisable bool) bool {
@@ -313,6 +313,15 @@ func (s *OpenAIGatewayService) openAIOAuth429RetryWindowActive(account *Account)
 		return false
 	}
 	now := time.Now()
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		start, err := cache.OpenAIOAuth429RetryStart(ctx, account.ID, now, openAIOAuth429RetryWindow, openAIOAuth429MaxRetryDelay)
+		if err == nil {
+			s.openaiOAuth429RetryStartedAt.Store(account.ID, start)
+			return time.Now().Before(start.Add(openAIOAuth429RetryWindow))
+		}
+	}
 	value, _ := s.openaiOAuth429RetryStartedAt.LoadOrStore(account.ID, now)
 	startedAt, ok := value.(time.Time)
 	if !ok {
@@ -326,6 +335,16 @@ func (s *OpenAIGatewayService) openAIOAuth429RetryDeadline(account *Account) tim
 	if s == nil || !isOpenAIOAuthAccount(account) || account.IsShadow() {
 		return time.Time{}
 	}
+	if start, ok := readOpenAIRuntime(s, func(ctx context.Context, cache OpenAIRuntimeCache) (time.Time, error) {
+		return cache.OpenAIOAuth429RetryStart(ctx, account.ID, time.Time{}, openAIOAuth429RetryWindow, openAIOAuth429MaxRetryDelay)
+	}); ok {
+		if start.IsZero() {
+			s.openaiOAuth429RetryStartedAt.Delete(account.ID)
+			return time.Time{}
+		}
+		s.openaiOAuth429RetryStartedAt.Store(account.ID, start)
+		return start.Add(openAIOAuth429RetryWindow)
+	}
 	value, ok := s.openaiOAuth429RetryStartedAt.Load(account.ID)
 	if !ok {
 		return time.Time{}
@@ -335,6 +354,15 @@ func (s *OpenAIGatewayService) openAIOAuth429RetryDeadline(account *Account) tim
 		return time.Time{}
 	}
 	return startedAt.Add(openAIOAuth429RetryWindow)
+}
+
+func (s *OpenAIGatewayService) clearOpenAIOAuth429Retry(accountID int64) {
+	s.openaiOAuth429RetryStartedAt.Delete(accountID)
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		_ = cache.DeleteOpenAIOAuth429Retry(ctx, accountID)
+	}
 }
 
 func openAIOAuth429SameAccountRetryDelay(headers http.Header, deadline time.Time) time.Duration {
@@ -362,6 +390,21 @@ func (s *OpenAIGatewayService) BlockAccountScheduling(account *Account, until ti
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
 	mu.Lock()
 	defer mu.Unlock()
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		if !until.After(time.Now()) {
+			until = time.Now().Add(openAIStopSchedulingBridgeCooldown)
+		}
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		// Submit the requested deadline, not a potentially stale local maximum.
+		if block, err := cache.ExtendOpenAIAccountBlock(ctx, account.ID, until); err == nil {
+			s.storeOpenAIAccountBlockLocked(account.ID, block)
+			return
+		}
+		// No Redis version acknowledges this write, even if an earlier
+		// shared block happened to have the same deadline.
+		s.openaiAccountRuntimeSharedBlock.Delete(account.ID)
+	}
 	_, _ = s.blockAccountSchedulingLocked(account, until, reason)
 }
 
@@ -417,34 +460,28 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	mu := s.openAIAccountRuntimeBlockLock(accountID)
 	mu.Lock()
 	defer mu.Unlock()
-	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		_, _ = cache.ClearOpenAIAccountBlock(ctx, accountID, "")
+	}
+	s.storeOpenAIAccountBlockLocked(accountID, OpenAIAccountBlock{})
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
-	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) bool {
-	if s == nil || !isOpenAIAccount(account) {
-		return false
+	return s.peekOpenAIAccountRuntimeBlock(account).blocked
+}
+
+func (s *OpenAIGatewayService) storeOpenAIAccountBlockLocked(accountID int64, block OpenAIAccountBlock) {
+	if block.Until.IsZero() {
+		s.openaiAccountRuntimeBlockUntil.Delete(accountID)
+		s.openaiAccountRuntimeSharedBlock.Delete(accountID)
+	} else {
+		s.openaiAccountRuntimeBlockUntil.Store(accountID, block.Until)
+		s.openaiAccountRuntimeSharedBlock.Store(accountID, block)
 	}
-	mu := s.openAIAccountRuntimeBlockLock(account.ID)
-	mu.Lock()
-	defer mu.Unlock()
-	value, ok := s.openaiAccountRuntimeBlockUntil.Load(account.ID)
-	if !ok {
-		return false
-	}
-	cooldownUntil, ok := value.(time.Time)
-	if !ok || cooldownUntil.IsZero() {
-		s.openaiAccountRuntimeBlockUntil.Delete(account.ID)
-		s.openaiAccountRuntimeBlockGeneration.Store(account.ID, s.openaiAccountRuntimeBlockSequence.Add(1))
-		return false
-	}
-	if time.Now().Before(cooldownUntil) {
-		return true
-	}
-	s.openaiAccountRuntimeBlockUntil.Delete(account.ID)
-	s.openaiAccountRuntimeBlockGeneration.Store(account.ID, s.openaiAccountRuntimeBlockSequence.Add(1))
-	return false
+	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
 func (s *OpenAIGatewayService) getOpenAIAccountModelTransientState() *openAIAccountModelTransientState {
@@ -485,7 +522,27 @@ func (s *OpenAIGatewayService) recordOpenAIAccountModelTransientFailure(account 
 	if state == nil {
 		return openAIAccountModelTransientDecision{}
 	}
-	return state.recordFailure(account.ID, openAIAccountModelTransientModel(canonicalModel), now)
+	key, ok := openAIAccountModelTransientKey(account.ID, canonicalModel)
+	if !ok {
+		return openAIAccountModelTransientDecision{}
+	}
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		if now.IsZero() {
+			now = time.Now()
+		}
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		failure := OpenAIModelFailure{At: now, StreakTTL: openAIModelTransientStreakTTL, ShortCooldown: openAIModelTransientShortCooldown, LongCooldown: openAIModelTransientLongCooldown}
+		if v, err := cache.OpenAIModelTransient(ctx, key.AccountID, key.Model, &failure); err == nil {
+			state.applyShared(key, v, now)
+			decision := openAIAccountModelTransientDecision{FailureStreak: v.Failures, BlockUntil: v.BlockUntil}
+			if !v.BlockUntil.IsZero() {
+				decision.Cooldown = v.BlockUntil.Sub(v.LastFailure)
+			}
+			return decision
+		}
+	}
+	return state.recordFailure(key.AccountID, key.Model, now)
 }
 
 func (s *OpenAIGatewayService) clearOpenAIAccountModelTransientState(accountID int64, model string) {
@@ -493,7 +550,16 @@ func (s *OpenAIGatewayService) clearOpenAIAccountModelTransientState(accountID i
 	if state == nil {
 		return
 	}
-	state.recordSuccess(accountID, model)
+	key, ok := openAIAccountModelTransientKey(accountID, model)
+	if !ok {
+		return
+	}
+	state.recordSuccess(accountID, key.Model)
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		_ = cache.DeleteOpenAIModelTransient(ctx, accountID, key.Model)
+	}
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountModelRuntimeBlocked(account *Account, requestedModel string) bool {
@@ -505,7 +571,18 @@ func (s *OpenAIGatewayService) isOpenAIAccountModelRuntimeBlocked(account *Accou
 		return false
 	}
 	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, requestedModel)
-	return state.isBlocked(account.ID, openAIAccountModelTransientModel(canonicalModel), time.Now())
+	key, ok := openAIAccountModelTransientKey(account.ID, canonicalModel)
+	if !ok {
+		return false
+	}
+	if v, ok := readOpenAIRuntime(s, func(ctx context.Context, cache OpenAIRuntimeCache) (OpenAICircuitState, error) {
+		return cache.OpenAIModelTransient(ctx, key.AccountID, key.Model, nil)
+	}); ok {
+		now := time.Now()
+		state.applyShared(key, v, now)
+		return now.Before(v.BlockUntil)
+	}
+	return state.isBlocked(key.AccountID, key.Model, time.Now())
 }
 
 func accountPersistedSchedulingCooldownActive(account *Account) bool {
@@ -528,6 +605,7 @@ func accountPersistedSchedulingCooldownActive(account *Account) bool {
 type openAIAccountRuntimeBlockSnapshot struct {
 	until      time.Time
 	generation uint64
+	version    string
 	blocked    bool
 }
 
@@ -535,27 +613,59 @@ func (s *OpenAIGatewayService) peekOpenAIAccountRuntimeBlock(account *Account) o
 	if s == nil || !isOpenAIAccount(account) {
 		return openAIAccountRuntimeBlockSnapshot{}
 	}
+	before, _ := s.openaiAccountRuntimeBlockGeneration.Load(account.ID)
+	block, shared := readOpenAIRuntime(s, func(ctx context.Context, cache OpenAIRuntimeCache) (OpenAIAccountBlock, error) {
+		return cache.GetOpenAIAccountBlock(ctx, account.ID)
+	})
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
 	mu.Lock()
 	defer mu.Unlock()
+	generation, _ := s.openaiAccountRuntimeBlockGeneration.Load(account.ID)
+	cached, _ := s.openaiAccountRuntimeSharedBlock.Load(account.ID)
+	previous, _ := cached.(OpenAIAccountBlock)
 	value, ok := s.openaiAccountRuntimeBlockUntil.Load(account.ID)
+	// A temporary credential CAS guard is process-local and may be rolled
+	// back independently. Never replace that guard with a Redis snapshot.
+	localUntil, _ := value.(time.Time)
+	unsynced := ok && (previous.Version == "" || !localUntil.Equal(previous.Until))
+	// A miss can invalidate a mirrored block, but cannot acknowledge
+	// recovery from a failed write. A shorter snapshot cannot do so either.
+	localGuard := unsynced && (account.Platform == PlatformGrok ||
+		(time.Now().Before(localUntil) && !block.Until.After(localUntil)))
+	if shared && !localGuard && before == generation {
+		if block.Until.IsZero() {
+			if ok {
+				s.storeOpenAIAccountBlockLocked(account.ID, OpenAIAccountBlock{})
+				s.openaiOAuth429RetryStartedAt.Delete(account.ID)
+			}
+			return openAIAccountRuntimeBlockSnapshot{}
+		}
+		if block != previous || value != block.Until {
+			s.storeOpenAIAccountBlockLocked(account.ID, block)
+			previous = block
+			value, ok = block.Until, true
+			generation, _ = s.openaiAccountRuntimeBlockGeneration.Load(account.ID)
+		}
+	}
 	if !ok {
 		return openAIAccountRuntimeBlockSnapshot{}
 	}
 	until, isTime := value.(time.Time)
 	if !isTime || until.IsZero() || !time.Now().Before(until) {
-		s.openaiAccountRuntimeBlockUntil.Delete(account.ID)
+		s.storeOpenAIAccountBlockLocked(account.ID, OpenAIAccountBlock{})
 		s.openaiOAuth429RetryStartedAt.Delete(account.ID)
-		s.openaiAccountRuntimeBlockGeneration.Store(account.ID, s.openaiAccountRuntimeBlockSequence.Add(1))
 		return openAIAccountRuntimeBlockSnapshot{}
 	}
-	generation, _ := s.openaiAccountRuntimeBlockGeneration.Load(account.ID)
 	gen, _ := generation.(uint64)
-	return openAIAccountRuntimeBlockSnapshot{until: until, generation: gen, blocked: true}
+	var version string
+	if previous.Until.Equal(until) {
+		version = previous.Version
+	}
+	return openAIAccountRuntimeBlockSnapshot{until: until, generation: gen, version: version, blocked: true}
 }
 
-// clearOpenAIAccountRuntimeBlockIfUnchanged deletes the in-process account block
-// only when generation and deadline are unchanged. A newer block installed after
+// clearOpenAIAccountRuntimeBlockIfUnchanged clears both copies only if the
+// generation, deadline and Redis version still match. A newer block after
 // peek must be kept even if its deadline happens to match.
 func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(accountID int64, snapshot openAIAccountRuntimeBlockSnapshot) {
 	if s == nil || accountID <= 0 || !snapshot.blocked {
@@ -573,9 +683,15 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 	if !ok || !isTime || !currentUntil.Equal(snapshot.until) {
 		return
 	}
-	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok && snapshot.version != "" {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		if cleared, err := cache.ClearOpenAIAccountBlock(ctx, accountID, snapshot.version); err == nil && !cleared {
+			return
+		}
+	}
+	s.storeOpenAIAccountBlockLocked(accountID, OpenAIAccountBlock{})
 	s.openaiOAuth429RetryStartedAt.Delete(accountID)
-	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
 
 // isOpenAIAccountRequestRuntimeBlocked treats persisted cooldown fields on the
@@ -590,6 +706,9 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 	}
 	snapshot := s.peekOpenAIAccountRuntimeBlock(account)
 	if snapshot.blocked {
+		if _, shared := s.cache.(OpenAIRuntimeCache); shared && account.Platform == PlatformOpenAI && snapshot.version == "" {
+			return true // Local-only fallback is cleared explicitly or by expiry.
+		}
 		if accountPersistedSchedulingCooldownActive(account) {
 			return true
 		}
@@ -603,6 +722,15 @@ func (s *OpenAIGatewayService) recordOpenAIOAuth429() {
 		return
 	}
 	now := time.Now()
+	if cache, ok := s.cache.(OpenAIRuntimeCache); ok {
+		ctx, cancel := openAIRuntimeContext()
+		defer cancel()
+		if count, remaining, err := cache.IncrementOpenAIOAuth429(ctx, openAIOAuth429StormWindow); err == nil {
+			s.openaiOAuth429WindowStartUnixNano.Store(now.Add(remaining - openAIOAuth429StormWindow).UnixNano())
+			s.openaiOAuth429WindowCount.Store(count)
+			return
+		}
+	}
 	windowStart := s.openaiOAuth429WindowStartUnixNano.Load()
 	if windowStart == 0 || now.Sub(time.Unix(0, windowStart)) >= openAIOAuth429StormWindow {
 		if s.openaiOAuth429WindowStartUnixNano.CompareAndSwap(windowStart, now.UnixNano()) {

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,13 @@ type OpenAIWSTurnStateCache interface {
 	SetOpenAIWSTurnState(ctx context.Context, key string, state OpenAIWSTurnState, ttl time.Duration) error
 	GetOpenAIWSTurnState(ctx context.Context, key string) (OpenAIWSTurnState, time.Duration, error)
 	DeleteOpenAIWSTurnState(ctx context.Context, key string) error
+}
+
+// OpenAIInvalidEncryptedCache shares only rejected content digests. Marks
+// merge atomically and reads include the remaining lifetime of the set.
+type OpenAIInvalidEncryptedCache interface {
+	MarkOpenAIInvalidEncrypted(ctx context.Context, key string, digests []string, limit int, ttl time.Duration) error
+	GetOpenAIInvalidEncrypted(ctx context.Context, key string) ([]string, time.Duration, error)
 }
 
 type OpenAIWSTurnState struct {
@@ -100,7 +108,7 @@ type OpenAIWSStateStore interface {
 
 	// invalid_encrypted_content lineage：按会话记录已被上游拒绝的
 	// encrypted_content 摘要，后续 turn 进场时仅剥离命中项，避免同一失效
-	// 密文随客户端历史反复触发"整包被拒→剥离→重试/重连"。仅进程内有效。
+	// 密文随客户端历史反复触发"整包被拒→剥离→重试/重连"。
 	MarkSessionInvalidEncryptedContent(groupID int64, sessionHash string, digests []string, ttl time.Duration)
 	GetSessionInvalidEncryptedContentDigests(groupID int64, sessionHash string) map[string]struct{}
 	// HasAnySessionInvalidEncryptedContent 是热路径快速探测：全局无记录时
@@ -122,8 +130,9 @@ type defaultOpenAIWSStateStore struct {
 	sessionToConnMu      sync.RWMutex
 	sessionToConn        map[string]openAIWSSessionConnBinding
 
-	sessionInvalidEncryptedMu sync.RWMutex
-	sessionInvalidEncrypted   map[string]openAIWSInvalidEncryptedBinding
+	sessionInvalidEncryptedMu   sync.RWMutex
+	invalidEncryptedReadBackoff openAIRedisReadBackoff
+	sessionInvalidEncrypted     map[string]openAIWSInvalidEncryptedBinding
 
 	lastCleanupUnixNano atomic.Int64
 }
@@ -498,19 +507,35 @@ func (s *defaultOpenAIWSStateStore) MarkSessionInvalidEncryptedContent(groupID i
 	ttl = normalizeOpenAIWSTTL(ttl)
 	s.maybeCleanup()
 
-	now := time.Now()
+	// Bound and deduplicate the write independently of the local set, which
+	// may be stale. Keep the first distinct digests in their original order.
+	updates := make([]string, 0, min(len(digests), openAIWSInvalidEncryptedDigestsPerSession))
+	seen := make(map[string]struct{}, cap(updates))
 	overflowed := 0
+	for _, digest := range digests {
+		digest = strings.TrimSpace(digest)
+		if _, duplicate := seen[digest]; digest == "" || duplicate {
+			continue
+		}
+		if len(updates) >= openAIWSInvalidEncryptedDigestsPerSession {
+			overflowed++
+			continue
+		}
+		seen[digest] = struct{}{}
+		updates = append(updates, digest)
+	}
+	if len(updates) == 0 {
+		return
+	}
+
+	now := time.Now()
 	s.sessionInvalidEncryptedMu.Lock()
 	ensureBindingCapacity(s.sessionInvalidEncrypted, key, openAIWSStateStoreMaxEntriesPerMap)
 	binding, ok := s.sessionInvalidEncrypted[key]
 	if !ok || now.After(binding.expiresAt) || binding.digests == nil {
-		binding = openAIWSInvalidEncryptedBinding{digests: make(map[string]struct{}, len(digests))}
+		binding = openAIWSInvalidEncryptedBinding{digests: seen}
 	}
-	for _, digest := range digests {
-		digest = strings.TrimSpace(digest)
-		if digest == "" {
-			continue
-		}
+	for _, digest := range updates {
 		if len(binding.digests) >= openAIWSInvalidEncryptedDigestsPerSession {
 			if _, exists := binding.digests[digest]; !exists {
 				overflowed++
@@ -522,6 +547,12 @@ func (s *defaultOpenAIWSStateStore) MarkSessionInvalidEncryptedContent(groupID i
 	binding.expiresAt = now.Add(ttl)
 	s.sessionInvalidEncrypted[key] = binding
 	s.sessionInvalidEncryptedMu.Unlock()
+
+	if shared, ok := s.cache.(OpenAIInvalidEncryptedCache); ok {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		_ = shared.MarkOpenAIInvalidEncrypted(ctx, key, updates, openAIWSInvalidEncryptedDigestsPerSession, ttl)
+	}
 
 	// HasAny/Get 在每个 OpenAI 请求热路径上抢同一把锁，日志 IO 必须在锁外。
 	if overflowed > 0 {
@@ -540,6 +571,42 @@ func (s *defaultOpenAIWSStateStore) GetSessionInvalidEncryptedContentDigests(gro
 	}
 	s.maybeCleanup()
 
+	if shared, ok := s.cache.(OpenAIInvalidEncryptedCache); ok && !s.invalidEncryptedReadBackoff.paused() {
+		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
+		defer cancel()
+		s.sessionInvalidEncryptedMu.RLock()
+		before := s.sessionInvalidEncrypted[key].expiresAt
+		s.sessionInvalidEncryptedMu.RUnlock()
+		start := time.Now()
+		members, ttl, err := shared.GetOpenAIInvalidEncrypted(ctx, key)
+		s.invalidEncryptedReadBackoff.observe(ctx, err)
+		if err == nil {
+			if len(members) == 0 && before.IsZero() {
+				return nil
+			}
+			var digests map[string]struct{}
+			if len(members) > 0 {
+				digests = make(map[string]struct{}, len(members))
+				for _, digest := range members {
+					digests[digest] = struct{}{}
+				}
+			}
+			// Never hold the local lock during Redis I/O or overwrite a
+			// concurrent local mark with an older snapshot.
+			s.sessionInvalidEncryptedMu.Lock()
+			if s.sessionInvalidEncrypted[key].expiresAt == before {
+				if len(digests) == 0 {
+					delete(s.sessionInvalidEncrypted, key)
+				} else {
+					ensureBindingCapacity(s.sessionInvalidEncrypted, key, openAIWSStateStoreMaxEntriesPerMap)
+					s.sessionInvalidEncrypted[key] = openAIWSInvalidEncryptedBinding{digests: maps.Clone(digests), expiresAt: start.Add(ttl)}
+				}
+			}
+			s.sessionInvalidEncryptedMu.Unlock()
+			return digests
+		}
+	}
+
 	now := time.Now()
 	s.sessionInvalidEncryptedMu.RLock()
 	defer s.sessionInvalidEncryptedMu.RUnlock()
@@ -547,14 +614,14 @@ func (s *defaultOpenAIWSStateStore) GetSessionInvalidEncryptedContentDigests(gro
 	if !ok || now.After(binding.expiresAt) || len(binding.digests) == 0 {
 		return nil
 	}
-	digests := make(map[string]struct{}, len(binding.digests))
-	for digest := range binding.digests {
-		digests[digest] = struct{}{}
-	}
-	return digests
+	return maps.Clone(binding.digests)
 }
 
 func (s *defaultOpenAIWSStateStore) HasAnySessionInvalidEncryptedContent() bool {
+	// An empty local map cannot rule out marks made on another node.
+	if _, ok := s.cache.(OpenAIInvalidEncryptedCache); ok && !s.invalidEncryptedReadBackoff.paused() {
+		return true
+	}
 	s.sessionInvalidEncryptedMu.RLock()
 	defer s.sessionInvalidEncryptedMu.RUnlock()
 	return len(s.sessionInvalidEncrypted) > 0

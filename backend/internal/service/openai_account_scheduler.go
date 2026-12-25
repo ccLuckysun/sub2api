@@ -2243,7 +2243,14 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	if NormalizeOpenAICompatiblePlatform(platform) != PlatformOpenAI {
 		return selection, decision, err
 	}
-	blocked := s.getOpenAIProxyStreamCircuit().activeBlockCount(time.Now())
+	circuit := s.getOpenAIProxyStreamCircuit()
+	blocked := circuit.activeBlockCount(time.Now())
+	// A cold node can exhaust the first pass before examining any proxy.
+	if blocked == 0 && circuit != nil && !circuit.settings.disabled {
+		blocked, _ = readOpenAIRuntime(s, func(ctx context.Context, cache OpenAIRuntimeCache) (int, error) {
+			return cache.ActiveOpenAIProxyQuarantines(ctx)
+		})
+	}
 	if blocked == 0 {
 		return selection, decision, err
 	}
@@ -2629,7 +2636,7 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 		}
 	}
 	if success {
-		s.openaiOAuth429RetryStartedAt.Delete(accountID)
+		s.clearOpenAIOAuth429Retry(accountID)
 		s.clearOpenAIAccountModelTransientState(accountID, normalizeOpenAIAccountModelTransientModel(model))
 	}
 	scheduler := s.getOpenAIAccountScheduler(context.Background())

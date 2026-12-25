@@ -36,17 +36,19 @@ type sessionMemoryEntry struct {
 // there is no goroutine waiting for the lifetime of a service or test instance.
 // The zero value is ready for use.
 type sessionMemoryCache struct {
-	mu         sync.Mutex
-	entries    map[string]*list.Element
-	prefixes   map[uint64][]*list.Element
-	lru        list.List
-	seed       maphash.Seed
-	bytes      int
-	maxEntries int
-	maxBytes   int
-	sweep      time.Duration
-	timer      *time.Timer
-	closed     bool
+	mu                sync.Mutex
+	entries           map[string]*list.Element
+	prefixes          map[uint64][]*list.Element
+	lru               list.List
+	seed              maphash.Seed
+	bytes             int
+	maxEntries        int
+	maxBytes          int
+	sweep             time.Duration
+	timer             *time.Timer
+	closed            bool
+	generation        uint64
+	digestReadBackoff openAIRedisReadBackoff
 }
 
 func (c *sessionMemoryCache) initLocked() {
@@ -70,6 +72,10 @@ func (c *sessionMemoryCache) initLocked() {
 func (c *sessionMemoryCache) Store(key string, value sessionMemoryValue) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.storeLocked(key, value)
+}
+
+func (c *sessionMemoryCache) storeLocked(key string, value sessionMemoryValue) {
 	if c.closed {
 		return
 	}
@@ -95,6 +101,7 @@ func (c *sessionMemoryCache) Store(key string, value sessionMemoryValue) {
 	c.entries[key] = element
 	c.prefixes[entry.hash] = append(c.prefixes[entry.hash], element)
 	c.bytes += cost
+	c.generation++
 	if c.timer == nil {
 		c.timer = time.AfterFunc(c.sweep, c.sweepExpired)
 	}
@@ -121,10 +128,13 @@ func (c *sessionMemoryCache) Delete(key string) {
 	defer c.mu.Unlock()
 	if element := c.entries[key]; element != nil {
 		c.removeLocked(element)
+	} else {
+		c.generation++ // Invalidate an in-flight fill even on a cold delete.
 	}
 }
 
 func (c *sessionMemoryCache) removeLocked(element *list.Element) {
+	c.generation++
 	entry, _ := element.Value.(*sessionMemoryEntry)
 	delete(c.entries, entry.key)
 	indexed := c.prefixes[entry.hash]
@@ -170,6 +180,7 @@ func (c *sessionMemoryCache) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
+	c.generation++
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
@@ -186,24 +197,17 @@ func (c *sessionMemoryCache) ItemCount() int {
 	return len(c.entries)
 }
 
-// longestDigestPrefix uses incrementally hashed prefixes to avoid allocating
+type digestPrefix struct {
+	hash uint64
+	end  int
+}
+
+// digestPrefixes uses incrementally hashed prefixes to avoid allocating
 // and hashing ns+chain[:end] for every message. Keys remain unchanged, and a
 // hash hit is checked against the full original key, including its namespace.
 // Hashing and temporary storage are O(len(chain)); map lookups are O(messages).
-func (c *sessionMemoryCache) longestDigestPrefix(ns, chain string) (sessionMemoryValue, string, bool) {
-	c.mu.Lock()
-	if len(c.entries) == 0 {
-		c.mu.Unlock()
-		return nil, "", false
-	}
-	seed := c.seed
-	c.mu.Unlock()
-
-	type prefix struct {
-		hash uint64
-		end  int
-	}
-	prefixes := make([]prefix, 0, strings.Count(chain, "-")+1)
+func digestPrefixes(seed maphash.Seed, ns, chain string) []digestPrefix {
+	prefixes := make([]digestPrefix, 0, strings.Count(chain, "-")+1)
 	var hash maphash.Hash
 	hash.SetSeed(seed)
 	_, _ = hash.WriteString(ns)
@@ -213,16 +217,69 @@ func (c *sessionMemoryCache) longestDigestPrefix(ns, chain string) (sessionMemor
 			continue
 		}
 		_, _ = hash.WriteString(chain[start:i])
-		prefixes = append(prefixes, prefix{hash: hash.Sum64(), end: i})
+		prefixes = append(prefixes, digestPrefix{hash: hash.Sum64(), end: i})
 		// Include the separator only in subsequent, longer prefixes.
 		_, _ = hash.WriteString("-")
 		start = i + 1
 	}
 	_, _ = hash.WriteString(chain[start:])
-	prefixes = append(prefixes, prefix{hash: hash.Sum64(), end: len(chain)})
+	return append(prefixes, digestPrefix{hash: hash.Sum64(), end: len(chain)})
+}
 
+func (c *sessionMemoryCache) longestDigestPrefix(ns, chain string) (sessionMemoryValue, string, bool) {
+	c.mu.Lock()
+	if len(c.entries) == 0 {
+		c.mu.Unlock()
+		return nil, "", false
+	}
+	seed := c.seed
+	c.mu.Unlock()
+
+	prefixes := digestPrefixes(seed, ns, chain)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	element, i := c.longestDigestPrefixLocked(ns, chain, prefixes)
+	if element == nil {
+		return nil, "", false
+	}
+	c.lru.MoveToFront(element)
+	entry, _ := element.Value.(*sessionMemoryEntry)
+	return entry.value, chain[:prefixes[i].end], true
+}
+
+// A prefix can be inserted and deleted during Redis I/O, leaving the same
+// longest match (including nil). Only refresh an unchanged generation.
+func (c *sessionMemoryCache) prepareDigestRefresh(ns, chain string) func(string, sessionMemoryValue) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return func(string, sessionMemoryValue) {}
+	}
+	c.initLocked()
+	seed := c.seed
+	before := c.generation
+	c.mu.Unlock()
+
+	prefixes := digestPrefixes(seed, ns, chain)
+	return func(matched string, value sessionMemoryValue) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.generation != before {
+			return
+		}
+		current, i := c.longestDigestPrefixLocked(ns, chain, prefixes)
+		// Discard all longer prefixes Redis proved absent, even on a miss.
+		for current != nil && prefixes[i].end > len(matched) {
+			c.removeLocked(current)
+			current, i = c.longestDigestPrefixLocked(ns, chain, prefixes[:i])
+		}
+		if matched != "" {
+			c.storeLocked(ns+matched, value)
+		}
+	}
+}
+
+func (c *sessionMemoryCache) longestDigestPrefixLocked(ns, chain string, prefixes []digestPrefix) (*list.Element, int) {
 	now := time.Now()
 	for i := len(prefixes) - 1; i >= 0; i-- {
 		candidate := prefixes[i]
@@ -236,9 +293,8 @@ func (c *sessionMemoryCache) longestDigestPrefix(ns, chain string) (sessionMemor
 			if len(entry.key) != len(ns)+candidate.end || !strings.HasPrefix(entry.key, ns) || entry.key[len(ns):] != chain[:candidate.end] {
 				continue
 			}
-			c.lru.MoveToFront(element)
-			return entry.value, chain[:candidate.end], true
+			return element, i
 		}
 	}
-	return nil, "", false
+	return nil, -1
 }
