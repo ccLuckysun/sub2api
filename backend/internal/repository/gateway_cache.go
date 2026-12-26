@@ -481,16 +481,41 @@ func (c *gatewayCache) FindDigestSession(ctx context.Context, namespace, chain s
 	return "", 0, "", 0, nil
 }
 
-// Keep concurrent marks additive and enforce the same per-session bound
-// across nodes, even when each writer has observed a different local set.
-var markInvalidEncryptedScript = redis.NewScript(`
-local size = redis.call('SCARD', KEYS[1])
+// Use a distinct seed so a rolling upgrade never treats an old Redis set as
+// a sorted set. Old session-only entries expire under their original TTL.
+func invalidEncryptedKey(key string) string {
+	return openAITurnKey("invalid-encrypted", "v2:"+key)
+}
+
+// Score each digest by its deadline on the Redis clock. Reclaim expired
+// slots before enforcing the cross-instance bound. A rejected insert must
+// never extend the lifetime of another digest.
+const invalidEncryptedClock = `
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+`
+
+var markInvalidEncryptedScript = redis.NewScript(invalidEncryptedClock + `
+local deadline = now + tonumber(ARGV[1])
 local limit = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+local size = redis.call('ZCARD', KEYS[1])
 for i = 3, #ARGV do
-  if size >= limit then break end
-  size = size + redis.call('SADD', KEYS[1], ARGV[i])
+  if size < limit or redis.call('ZSCORE', KEYS[1], ARGV[i]) then
+    size = size + redis.call('ZADD', KEYS[1], deadline, ARGV[i])
+  end
 end
-return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+local last = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')
+if #last == 0 then return 0 end
+return redis.call('PEXPIRE', KEYS[1], tonumber(last[2]) - now)
+`)
+
+var getInvalidEncryptedScript = redis.NewScript(invalidEncryptedClock + `
+local live = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. now, '+inf', 'WITHSCORES')
+for i = 2, #live, 2 do
+  live[i] = tostring(tonumber(live[i]) - now)
+end
+return live
 `)
 
 func (c *gatewayCache) MarkOpenAIInvalidEncrypted(ctx context.Context, key string, digests []string, limit int, ttl time.Duration) error {
@@ -503,22 +528,30 @@ func (c *gatewayCache) MarkOpenAIInvalidEncrypted(ctx context.Context, key strin
 	for _, digest := range digests {
 		args = append(args, digest)
 	}
-	return markInvalidEncryptedScript.Run(ctx, client, []string{openAITurnKey("invalid-encrypted", key)}, args...).Err()
+	return markInvalidEncryptedScript.Run(ctx, client, []string{invalidEncryptedKey(key)}, args...).Err()
 }
 
-func (c *gatewayCache) GetOpenAIInvalidEncrypted(ctx context.Context, key string) ([]string, time.Duration, error) {
+func (c *gatewayCache) GetOpenAIInvalidEncrypted(ctx context.Context, key string) (map[string]time.Duration, error) {
 	client, err := c.openAITurnClient(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	k := openAITurnKey("invalid-encrypted", key)
-	pipe := client.TxPipeline()
-	members := pipe.SMembers(ctx, k)
-	ttl := pipe.PTTL(ctx, k)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return nil, 0, err
+	pairs, err := getInvalidEncryptedScript.Run(ctx, client, []string{invalidEncryptedKey(key)}).StringSlice()
+	if err != nil || len(pairs) == 0 {
+		return nil, err
 	}
-	return members.Val(), ttl.Val(), nil
+	if len(pairs)%2 != 0 {
+		return nil, errors.New("invalid encrypted digest snapshot")
+	}
+	members := make(map[string]time.Duration, len(pairs)/2)
+	for i := 0; i < len(pairs); i += 2 {
+		ms, err := strconv.ParseInt(pairs[i+1], 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		members[pairs[i]] = time.Duration(ms) * time.Millisecond
+	}
+	return members, nil
 }
 
 func openAIAccountKey(namespace string, id int64) string {

@@ -132,7 +132,7 @@ func TestForwardOpsStreamingContent(t *testing.T) {
 				case "gemini_chat":
 					_, err = gemini.handleChatCompletionsStreamingResponseFromGemini(f.c, f.resp, start, "gemini-test", false, false)
 				case "gemini_native":
-					_, err = gemini.handleNativeStreamingResponse(f.c, f.resp, start, false, &Account{}, "")
+					_, err = gemini.handleNativeStreamingResponse(f.c, f.resp, start, false, &Account{}, "", nil)
 				case "antigravity_gemini":
 					_, err = ag.handleGeminiStreamingResponse(f.c, f.resp, start)
 				case "antigravity_claude":

@@ -94,7 +94,7 @@ func TestSharedDigestPromptKeyAndDeadline(t *testing.T) {
 	_, _, _, _, err = b.FindDigestSession(expired, namespace, chain)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, a.MarkOpenAIInvalidEncrypted(expired, "session", []string{"digest"}, 1, time.Minute), context.DeadlineExceeded)
-	_, _, err = b.GetOpenAIInvalidEncrypted(expired, "session")
+	_, err = b.GetOpenAIInvalidEncrypted(expired, "session")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -140,4 +140,34 @@ func TestSharedInvalidEncryptedLineage(t *testing.T) {
 	delete(got, "a0")
 	require.NoError(t, ca.rdb.Close())
 	require.Len(t, a.GetSessionInvalidEncryptedContentDigests(1, key), 512, "the fallback owns its copy")
+}
+
+func TestSharedInvalidEncryptedIndependentExpiry(t *testing.T) {
+	mr, a, b := sharedDigestCaches(t)
+	now := time.Unix(1700000000, 0)
+	mr.SetTime(now)
+	ctx := t.Context()
+	const key = "1:acct:2:3"
+	// A pre-upgrade instance may still own a plain set for the same key.
+	legacy := openAITurnKey("invalid-encrypted", key)
+	require.NoError(t, a.rdb.SAdd(ctx, legacy, "old").Err())
+	mark := func(cache *gatewayCache, digest string, ttl time.Duration) {
+		require.NoError(t, cache.MarkOpenAIInvalidEncrypted(ctx, key, []string{digest}, 2, ttl))
+	}
+	mark(a, "short", time.Minute)
+	mark(b, "long", 2*time.Minute)
+	mark(a, "overflow", time.Hour)
+	require.Equal(t, 2*time.Minute, mr.TTL(invalidEncryptedKey(key)))
+	mr.FastForward(time.Minute)
+	mr.SetTime(now.Add(time.Minute))
+	got, err := b.GetOpenAIInvalidEncrypted(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, map[string]time.Duration{"long": time.Minute}, got)
+	mark(b, "new", 10*time.Second)
+	mark(a, "long", 90*time.Second)
+	got, err = a.GetOpenAIInvalidEncrypted(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, map[string]time.Duration{"long": 90 * time.Second, "new": 10 * time.Second}, got)
+	require.Equal(t, 90*time.Second, mr.TTL(invalidEncryptedKey(key)))
+	require.Equal(t, []string{"old"}, a.rdb.SMembers(ctx, legacy).Val())
 }

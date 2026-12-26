@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,10 +47,10 @@ type OpenAIWSTurnStateCache interface {
 }
 
 // OpenAIInvalidEncryptedCache shares only rejected content digests. Marks
-// merge atomically and reads include the remaining lifetime of the set.
+// merge atomically and reads include the remaining lifetime of each digest.
 type OpenAIInvalidEncryptedCache interface {
 	MarkOpenAIInvalidEncrypted(ctx context.Context, key string, digests []string, limit int, ttl time.Duration) error
-	GetOpenAIInvalidEncrypted(ctx context.Context, key string) ([]string, time.Duration, error)
+	GetOpenAIInvalidEncrypted(ctx context.Context, key string) (map[string]time.Duration, error)
 }
 
 type OpenAIWSTurnState struct {
@@ -69,14 +68,15 @@ type openAIWSSessionConnBinding struct {
 	expiresAt time.Time
 }
 
-// openAIWSInvalidEncryptedBinding 记录一个会话中已被上游判定失效的
-// encrypted_content 摘要（invalid_encrypted_content lineage）。
+// openAIWSInvalidEncryptedBinding 记录单个 lineage 键（会话级或账号级）下已被上游
+// 判定失效的 encrypted_content 摘要及其独立过期时间。
 type openAIWSInvalidEncryptedBinding struct {
-	digests   map[string]struct{}
+	revision  uint64
+	digests   map[string]time.Time
 	expiresAt time.Time
 }
 
-// openAIWSInvalidEncryptedDigestsPerSession 是单会话摘要集合的存储自保护上限。
+// openAIWSInvalidEncryptedDigestsPerSession 是单个 lineage 键下摘要集合的存储自保护上限。
 // 超出后新增摘要被忽略，仅退化为"该项下次仍触发一次上游拒绝后的常规 recovery"，
 // 不影响正确性。
 const openAIWSInvalidEncryptedDigestsPerSession = 512
@@ -131,6 +131,7 @@ type defaultOpenAIWSStateStore struct {
 	sessionToConn        map[string]openAIWSSessionConnBinding
 
 	sessionInvalidEncryptedMu   sync.RWMutex
+	invalidEncryptedRevision    uint64 // guarded by sessionInvalidEncryptedMu, including across eviction
 	invalidEncryptedReadBackoff openAIRedisReadBackoff
 	sessionInvalidEncrypted     map[string]openAIWSInvalidEncryptedBinding
 
@@ -504,9 +505,6 @@ func (s *defaultOpenAIWSStateStore) MarkSessionInvalidEncryptedContent(groupID i
 	if key == "" || len(digests) == 0 {
 		return
 	}
-	ttl = normalizeOpenAIWSTTL(ttl)
-	s.maybeCleanup()
-
 	// Bound and deduplicate the write independently of the local set, which
 	// may be stale. Keep the first distinct digests in their original order.
 	updates := make([]string, 0, min(len(digests), openAIWSInvalidEncryptedDigestsPerSession))
@@ -528,23 +526,47 @@ func (s *defaultOpenAIWSStateStore) MarkSessionInvalidEncryptedContent(groupID i
 		return
 	}
 
+	ttl = normalizeOpenAIWSTTL(ttl)
+	s.maybeCleanup()
 	now := time.Now()
+	digestExpiry := now.Add(ttl)
+	updated := false
+	prunedExpired := false
 	s.sessionInvalidEncryptedMu.Lock()
 	ensureBindingCapacity(s.sessionInvalidEncrypted, key, openAIWSStateStoreMaxEntriesPerMap)
 	binding, ok := s.sessionInvalidEncrypted[key]
 	if !ok || now.After(binding.expiresAt) || binding.digests == nil {
-		binding = openAIWSInvalidEncryptedBinding{digests: seen}
+		binding = openAIWSInvalidEncryptedBinding{digests: make(map[string]time.Time, len(updates))}
+		prunedExpired = true
 	}
 	for _, digest := range updates {
-		if len(binding.digests) >= openAIWSInvalidEncryptedDigestsPerSession {
-			if _, exists := binding.digests[digest]; !exists {
-				overflowed++
-			}
+		if _, exists := binding.digests[digest]; exists {
+			binding.digests[digest] = digestExpiry
+			updated = true
 			continue
 		}
-		binding.digests[digest] = struct{}{}
+		if len(binding.digests) >= openAIWSInvalidEncryptedDigestsPerSession && !prunedExpired {
+			for existing, exp := range binding.digests {
+				if now.After(exp) {
+					delete(binding.digests, existing)
+				}
+			}
+			prunedExpired = true
+		}
+		if len(binding.digests) >= openAIWSInvalidEncryptedDigestsPerSession {
+			overflowed++
+			continue
+		}
+		binding.digests[digest] = digestExpiry
+		updated = true
 	}
-	binding.expiresAt = now.Add(ttl)
+	if updated {
+		s.invalidEncryptedRevision++
+		binding.revision = s.invalidEncryptedRevision
+		if digestExpiry.After(binding.expiresAt) {
+			binding.expiresAt = digestExpiry
+		}
+	}
 	s.sessionInvalidEncrypted[key] = binding
 	s.sessionInvalidEncryptedMu.Unlock()
 
@@ -575,31 +597,44 @@ func (s *defaultOpenAIWSStateStore) GetSessionInvalidEncryptedContentDigests(gro
 		ctx, cancel := withOpenAIWSStateStoreRedisTimeout(context.Background(), openAITurnStateRedisTimeout)
 		defer cancel()
 		s.sessionInvalidEncryptedMu.RLock()
-		before := s.sessionInvalidEncrypted[key].expiresAt
+		before := s.sessionInvalidEncrypted[key].revision
 		s.sessionInvalidEncryptedMu.RUnlock()
 		start := time.Now()
-		members, ttl, err := shared.GetOpenAIInvalidEncrypted(ctx, key)
+		members, err := shared.GetOpenAIInvalidEncrypted(ctx, key)
 		s.invalidEncryptedReadBackoff.observe(ctx, err)
 		if err == nil {
-			if len(members) == 0 && before.IsZero() {
+			if len(members) == 0 && before == 0 {
 				return nil
 			}
 			var digests map[string]struct{}
-			if len(members) > 0 {
-				digests = make(map[string]struct{}, len(members))
-				for _, digest := range members {
-					digests[digest] = struct{}{}
+			var snapshot openAIWSInvalidEncryptedBinding
+			now := time.Now()
+			for digest, ttl := range members {
+				exp := start.Add(ttl)
+				if !exp.After(now) {
+					continue
+				}
+				if digests == nil {
+					digests = make(map[string]struct{}, len(members))
+					snapshot.digests = make(map[string]time.Time, len(members))
+				}
+				digests[digest] = struct{}{}
+				snapshot.digests[digest] = exp
+				if exp.After(snapshot.expiresAt) {
+					snapshot.expiresAt = exp
 				}
 			}
 			// Never hold the local lock during Redis I/O or overwrite a
 			// concurrent local mark with an older snapshot.
 			s.sessionInvalidEncryptedMu.Lock()
-			if s.sessionInvalidEncrypted[key].expiresAt == before {
+			if s.sessionInvalidEncrypted[key].revision == before {
 				if len(digests) == 0 {
 					delete(s.sessionInvalidEncrypted, key)
 				} else {
 					ensureBindingCapacity(s.sessionInvalidEncrypted, key, openAIWSStateStoreMaxEntriesPerMap)
-					s.sessionInvalidEncrypted[key] = openAIWSInvalidEncryptedBinding{digests: maps.Clone(digests), expiresAt: start.Add(ttl)}
+					s.invalidEncryptedRevision++
+					snapshot.revision = s.invalidEncryptedRevision
+					s.sessionInvalidEncrypted[key] = snapshot
 				}
 			}
 			s.sessionInvalidEncryptedMu.Unlock()
@@ -614,7 +649,16 @@ func (s *defaultOpenAIWSStateStore) GetSessionInvalidEncryptedContentDigests(gro
 	if !ok || now.After(binding.expiresAt) || len(binding.digests) == 0 {
 		return nil
 	}
-	return maps.Clone(binding.digests)
+	digests := make(map[string]struct{}, len(binding.digests))
+	for digest, exp := range binding.digests {
+		if !now.After(exp) {
+			digests[digest] = struct{}{}
+		}
+	}
+	if len(digests) == 0 {
+		return nil
+	}
+	return digests
 }
 
 func (s *defaultOpenAIWSStateStore) HasAnySessionInvalidEncryptedContent() bool {
@@ -674,6 +718,15 @@ func cleanupExpiredInvalidEncryptedBindings(bindings map[string]openAIWSInvalidE
 	for key, binding := range bindings {
 		if now.After(binding.expiresAt) {
 			delete(bindings, key)
+		} else {
+			for digest, exp := range binding.digests {
+				if now.After(exp) {
+					delete(binding.digests, digest)
+				}
+			}
+			if len(binding.digests) == 0 {
+				delete(bindings, key)
+			}
 		}
 		scanned++
 		if scanned >= maxScan {

@@ -42,8 +42,8 @@ func (c *sharedDigestTestCache) MarkOpenAIInvalidEncrypted(ctx context.Context, 
 	return c.check(ctx)
 }
 
-func (c *sharedDigestTestCache) GetOpenAIInvalidEncrypted(ctx context.Context, key string) ([]string, time.Duration, error) {
-	return nil, 0, c.check(ctx)
+func (c *sharedDigestTestCache) GetOpenAIInvalidEncrypted(ctx context.Context, key string) (map[string]time.Duration, error) {
+	return nil, c.check(ctx)
 }
 
 func TestSharedCompatAnthropicDigestSessions(t *testing.T) {
@@ -175,13 +175,13 @@ func (c *slowSessionReads) FindDigestSession(ctx context.Context, ns, chain stri
 	}
 	return c.sharedDigestTestCache.FindDigestSession(ctx, ns, chain)
 }
-func (c *slowSessionReads) GetOpenAIInvalidEncrypted(ctx context.Context, key string) ([]string, time.Duration, error) {
+func (c *slowSessionReads) GetOpenAIInvalidEncrypted(ctx context.Context, key string) (map[string]time.Duration, error) {
 	c.encryptedCalls++
 	if c.encryptedCalls == 1 {
 		<-ctx.Done()
-		return nil, 0, ctx.Err()
+		return nil, ctx.Err()
 	}
-	return []string{"remote"}, time.Minute, nil
+	return map[string]time.Duration{"remote": time.Minute, "short": time.Second}, nil
 }
 
 func TestSharedDigestAndEncryptedReadBackoff(t *testing.T) {
@@ -208,7 +208,15 @@ func TestSharedDigestAndEncryptedReadBackoff(t *testing.T) {
 		require.Contains(t, ws.GetSessionInvalidEncryptedContentDigests(1, "s"), "local")
 		require.Equal(t, 1, cache.encryptedCalls)
 		time.Sleep(openAITurnStateRedisTimeout)
-		require.Contains(t, ws.GetSessionInvalidEncryptedContentDigests(1, "s"), "remote")
+		got := ws.GetSessionInvalidEncryptedContentDigests(1, "s")
+		require.Contains(t, got, "remote")
+		require.Contains(t, got, "short")
 		require.Equal(t, 2, cache.encryptedCalls)
+
+		// A subsequent Redis timeout must not revive the short-lived digest.
+		time.Sleep(2 * time.Second)
+		cache.encryptedCalls = 0
+		require.Equal(t, map[string]struct{}{"remote": {}}, ws.GetSessionInvalidEncryptedContentDigests(1, "s"))
+		require.Equal(t, 1, cache.encryptedCalls)
 	})
 }
