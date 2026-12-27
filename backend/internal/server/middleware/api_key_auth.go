@@ -489,17 +489,6 @@ func abortIfAPIKeyLookupClientGone(c *gin.Context, err error) bool {
 	return false
 }
 
-func maskOpsAPIKey(key string) string {
-	key = strings.TrimSpace(key)
-	if len(key) >= 24 {
-		return key[:8] + "…" + key[len(key)-4:]
-	}
-	if key != "" {
-		return "…"
-	}
-	return ""
-}
-
 func attachOpsAuthMeta(c *gin.Context, apiKey *service.APIKey) {
 	if c == nil || c.Request == nil || apiKey == nil {
 		return
@@ -524,7 +513,7 @@ func attachOpsAuthMeta(c *gin.Context, apiKey *service.APIKey) {
 			UserID:          apiKey.UserID,
 			APIKeyID:        apiKey.ID,
 			APIKeyName:      apiKey.Name,
-			APIKeyMasked:    maskOpsAPIKey(apiKey.Key),
+			APIKeyMasked:    monitoring.MaskOpsAPIKey(apiKey.Key),
 			Endpoint:        endpoint,
 			EndpointClass:   monitoring.EndpointClass(endpoint),
 		}

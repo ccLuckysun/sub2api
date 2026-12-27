@@ -341,7 +341,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	var usage OpenAIUsage
-	streamOps := newOpenAIStreamOps(nil, c)
+	streamOps := newOpenAIHTTPStreamOps(nil, c, resp)
 	var firstTokenMs *int
 	clientDisconnected := false
 	clientOutputStarted := false
@@ -404,7 +404,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
-			if trimmedPayload != "[DONE]" {
+			if trimmedPayload == "[DONE]" {
+				streamOps.complete(clientDisconnected)
+			} else {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
@@ -454,6 +456,18 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 	flushToClient()
+
+	// Compatible providers may finish with usage or finish_reason alone.
+	// Keep consuming through the final usage chunk for billing.
+	if !terminal.sawDone && terminal.Terminated() && (scanErr == nil || errors.Is(scanErr, errAnthropicNativeStreamIdle)) {
+		streamOps.complete(clientDisconnected)
+	}
+	// net/http also uses a private error for a closed response body.
+	if terminal.sawDone && scanErr != nil && (errors.Is(scanErr, context.Canceled) ||
+		errors.Is(scanErr, io.ErrClosedPipe) || errors.Is(scanErr, http.ErrBodyReadAfterClose) ||
+		strings.Contains(scanErr.Error(), "read on closed response body")) {
+		scanErr = nil
+	}
 
 	if errors.Is(scanErr, errAnthropicNativeStreamIdle) {
 		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。

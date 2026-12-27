@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -136,6 +137,39 @@ func TestOpenAICodexTurnStateMetrics(t *testing.T) {
 	require.Empty(t, h.Get(openAICodexTurnStateHeader))
 	for _, action := range []string{"missing", "captured", "replayed", "stripped_mismatch"} {
 		require.EqualValues(t, 1, testutil.ToFloat64(m.CodexTurnStateEvents.WithLabelValues("responses", action)), action)
+	}
+}
+
+func TestOpenAIRawChatOpsTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		readErr       error
+	}{
+		{"done", bridgeOpsChatSSE, nil},
+		{"done_and_cancel", bridgeOpsChatSSE, context.Canceled},
+		{"done_and_close", bridgeOpsChatSSE, errors.New("http: read on closed response body")},
+		{"finish_reason", strings.Split(bridgeOpsChatSSE, "data: [DONE]")[0], nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics, err := monitoring.NewOpsMetrics(prometheus.NewRegistry())
+			require.NoError(t, err)
+			sink := &openAIStreamSampleSink{}
+			ctx := monitoring.WithOpsRecorderDependencies(t.Context(), nil, nil, sink)
+			ctx, rec := monitoring.BeginGatewayRequest(ctx, "/v1/chat/completions", metrics)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+			upstream := &forwardOpsUpstream{responses: func(int) *http.Response {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: &streamReadCloser{payload: []byte(tc.payload), err: tc.readErr}}
+			}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			_, err = bridgeOpsInvoke(svc, ctx, c, bridgeOpsAccount("chat_raw"), "chat_raw", []byte(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+			require.NoError(t, err)
+			rec.Finalize(monitoring.FinalizeInput{Status: 200})
+			require.Equal(t, "success", *sink.sample.Result)
+			require.Equal(t, "completed", sink.sample.Projection.Terminal)
+			require.True(t, *sink.sample.Projection.StreamTerminalFrameSeen)
+			require.Equal(t, tc.readErr == nil, *sink.sample.Projection.StreamEOFSeen)
+		})
 	}
 }
 

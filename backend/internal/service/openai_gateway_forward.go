@@ -1861,6 +1861,12 @@ func newOpenAIStreamOps(ctx context.Context, c *gin.Context) openAIStreamOps {
 	return o
 }
 
+func newOpenAIHTTPStreamOps(ctx context.Context, c *gin.Context, resp *http.Response) openAIStreamOps {
+	o := newOpenAIStreamOps(ctx, c)
+	observeForwardOps(func() { o.handle = monitoring.ResponseHandle(resp) })
+	return o
+}
+
 func (o *openAIStreamOps) canceled() bool {
 	return (o.ctx != nil && o.ctx.Err() != nil) || (o.clientCtx != nil && o.clientCtx.Err() != nil)
 }
@@ -1871,6 +1877,7 @@ func (o *openAIStreamOps) complete(disconnected bool) {
 			return
 		}
 		if disconnected || o.canceled() || o.rec.ClientAborted() {
+			o.rec.MarkResponseTerminalFrameFor(o.handle)
 			if disconnected {
 				o.rec.MarkClientAbort("response")
 			}

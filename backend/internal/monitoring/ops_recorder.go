@@ -648,6 +648,21 @@ func (r *OpsRecorder) responseLocked(handle *OpsResponse) *OpsResponse {
 	return handle
 }
 
+// MarkResponseTerminalFrameFor preserves upstream evidence even when the
+// downstream has already disconnected and byte coverage remains partial.
+func (r *OpsRecorder) MarkResponseTerminalFrameFor(handle *OpsResponse) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.finalized {
+		if h := r.responseLocked(handle); h != nil {
+			h.terminalFrameSeen = true
+		}
+	}
+}
+
 // MarkResponseComplete records a protocol terminator on the active response.
 func (r *OpsRecorder) MarkResponseComplete() { r.MarkResponseCompleteFor(nil) }
 
@@ -658,10 +673,16 @@ func (r *OpsRecorder) MarkResponseCompleteFor(handle *OpsResponse) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.finalized || r.abortStage != "" {
+	if r.finalized {
 		return
 	}
-	if h := r.responseLocked(handle); h != nil && !h.readErr {
+	if h := r.responseLocked(handle); h != nil {
+		// A scanner can report a terminal frame after a speculative read has
+		// already failed. Keep protocol evidence separate from byte coverage.
+		h.terminalFrameSeen = true
+		if h.readErr || r.abortStage != "" {
+			return
+		}
 		h.completed = true
 		if h == r.activeResp {
 			r.markBytesComplete("resp_upstream")
@@ -684,10 +705,10 @@ func (r *OpsRecorder) ResponseCompletedFor(handle *OpsResponse) bool {
 	return handle != nil && handle.owner == r && handle.completed && r.abortStage == ""
 }
 
-// MarkResponseReadError invalidates protocol completion on the active response.
+// MarkResponseReadError records a pre-terminal read error on the active response.
 func (r *OpsRecorder) MarkResponseReadError() { r.MarkResponseReadErrorFor(nil) }
 
-// MarkResponseReadErrorFor invalidates completion for one physical response.
+// MarkResponseReadErrorFor ignores transport teardown after a protocol terminator.
 func (r *OpsRecorder) MarkResponseReadErrorFor(handle *OpsResponse) {
 	if r == nil {
 		return
@@ -697,9 +718,8 @@ func (r *OpsRecorder) MarkResponseReadErrorFor(handle *OpsResponse) {
 	if r.finalized {
 		return
 	}
-	if h := r.responseLocked(handle); h != nil {
+	if h := r.responseLocked(handle); h != nil && !h.terminalFrameSeen {
 		h.readErr = true
-		h.completed = false
 		if prev, ok := r.bytes["resp_upstream"]; ok && h == r.activeResp {
 			prev.status = "partial"
 			r.bytes["resp_upstream"] = prev
@@ -723,7 +743,9 @@ func (r *OpsRecorder) addResponseBytes(h *OpsResponse, n int64, status string) {
 	if r.finalized {
 		return
 	}
-	if h != r.activeResp {
+	if h == r.activeResp && h.completed && r.abortStage == "" {
+		status = "complete"
+	} else if h != r.activeResp {
 		// Late readers still contribute bytes, preserving the current status.
 		status = "partial"
 		if prev, ok := r.bytes["resp_upstream"]; ok {
@@ -736,8 +758,11 @@ func (r *OpsRecorder) addResponseBytes(h *OpsResponse, n int64, status string) {
 func (r *OpsRecorder) completeResponseBytes(h *OpsResponse, eof bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.finalized && h == r.activeResp && !h.readErr {
-		h.eofSeen = eof
+	if r.finalized {
+		return
+	}
+	h.eofSeen = h.eofSeen || eof
+	if h == r.activeResp && !h.readErr {
 		r.markBytesComplete("resp_upstream")
 	}
 }
@@ -1011,14 +1036,14 @@ type OpsAttempt struct {
 // for response callbacks that may arrive after another send has started.
 // Fields are private and protected by the owning Recorder mutex.
 type OpsResponse struct {
-	owner                         *OpsRecorder
-	bodyBound, completed, readErr bool
-	httpBody, eofSeen             bool
-	attempt                       *OpsAttempt
-	generation                    uint64
-	status                        int
-	headersAt, firstAt, bodyAt    time.Time
-	bodyErr                       error
+	owner                                *OpsRecorder
+	bodyBound, completed, readErr        bool
+	httpBody, eofSeen, terminalFrameSeen bool
+	attempt                              *OpsAttempt
+	generation                           uint64
+	status                               int
+	headersAt, firstAt, bodyAt           time.Time
+	bodyErr                              error
 }
 
 func (a *OpsAttempt) update(fn func(*OpsRecorder)) {
@@ -1468,18 +1493,25 @@ func (r *OpsRecorder) projectionMeta(result, reason string) *OpsProjectionMeta {
 			resp = nil
 		}
 	}
-	if resp != nil && resp.httpBody {
-		m.StreamEOFSeen = samplePtr(resp.eofSeen)
+	if resp != nil {
+		m.StreamTerminalFrameSeen = samplePtr(resp.terminalFrameSeen)
+		if resp.httpBody {
+			m.StreamEOFSeen = samplePtr(resp.eofSeen)
+		}
 	}
 	switch {
 	case reason == "upstream_read_timeout":
 		m.Terminal = reason
 	case reason == "client_abort_during_response" || r.abortStage == "response":
 		m.Terminal = "client_abort_during_response"
-	case r.streamFailure || (resp != nil && resp.readErr):
+	case r.streamFailure:
 		m.Terminal = "stream_error"
-	case resp != nil && resp.completed && result == "success" && r.abortStage == "":
-		m.Terminal = "completed"
+	case result == "success" || result == "ok":
+		if resp != nil && resp.terminalFrameSeen && r.abortStage == "" {
+			m.Terminal = "completed"
+		}
+	case resp != nil && (resp.readErr || resp.terminalFrameSeen):
+		m.Terminal = "stream_error"
 	}
 	return m
 }

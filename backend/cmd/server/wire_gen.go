@@ -357,7 +357,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	appStateProbe := provideAppStateProbe(registryAndMetrics, db, redisClient)
 	opsRuntime := monitoring.ProvideOpsRuntime(registryAndMetrics, accountLabels, opsSampleSink, appStateProbe)
 	state := server.ProvideLifecycle(configConfig, db, redisClient)
-	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient, metricsMiddleware, opsRuntime, state)
+	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient, metricsMiddleware, opsRuntime, state, db)
 	httpServer := server.ProvideHTTPServer(configConfig, engine)
 	prometheusRegistry := monitoring.ProvideRegistry(registryAndMetrics)
 	monitoringServer := monitoring.ProvideMetricsServer(configConfig, prometheusRegistry)

@@ -57,6 +57,7 @@ func ProvideRouter(
 	metricsMiddleware middleware2.MetricsMiddleware,
 	opsRuntime *monitoring.OpsRuntime,
 	state *lifecycle.State,
+	db *sql.DB,
 ) *gin.Engine {
 	if cfg.Server.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)
@@ -66,7 +67,7 @@ func ProvideRouter(
 	installObservability(r, cfg, metricsMiddleware, opsRuntime)
 	r.Use(lifecycleMiddleware(state))
 	configureTrustedProxies(r, cfg.Server)
-	registerOpsProjection(r, opsRuntime)
+	registerOpsProjection(r, opsRuntime, db)
 
 	// Wire up websearch Manager builder so it initializes on startup and rebuilds on config save.
 	settingService.SetWebSearchManagerBuilder(context.Background(), func(cfg *service.WebSearchEmulationConfig, proxyURLs map[int64]string) {
