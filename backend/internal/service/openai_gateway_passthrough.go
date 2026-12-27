@@ -2414,7 +2414,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
-	streamOps := newOpenAIStreamOps(ctx, c)
+	streamOps := newOpenAIHTTPStreamOps(ctx, c, resp)
 	var firstTokenMs *int
 	responseID := ""
 	ttftMode := s.openAITTFTMode(ctx)
@@ -2589,6 +2589,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			rawEventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			if isOpenAIWSTerminalEvent(rawEventType) || trimmedData == "[DONE]" {
 				receivedTerminator = true
+				streamOps.rec.MarkResponseTerminalFrameFor(streamOps.handle)
 			}
 			observer.ObserveOpenAI(dataBytes, rawEventType)
 			if needModelReplace {

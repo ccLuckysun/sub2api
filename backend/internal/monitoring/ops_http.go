@@ -96,17 +96,17 @@ func ResponseHandle(response *http.Response) *OpsResponse {
 }
 
 type opsHTTPBody struct {
-	body                 io.ReadCloser
-	direction            string
-	handle               *OpsResponse
-	mu                   sync.Mutex // serializes observation events, never held during I/O
-	terminal, first, eof bool
-	add                  func(int64, string)
-	complete             func(bool)
-	isComplete           func() bool
-	readErr              func()
-	firstByte            func()
-	done                 func(error)
+	body                          io.ReadCloser
+	direction                     string
+	handle                        *OpsResponse
+	mu                            sync.Mutex // serializes observation events, never held during I/O
+	closing, terminal, first, eof bool
+	add                           func(int64, string)
+	complete                      func(bool)
+	isComplete                    func() bool
+	readErr                       func()
+	firstByte                     func()
+	done                          func(error)
 }
 
 func (b *opsHTTPBody) OpsObservationDirection() string { return b.direction }
@@ -131,12 +131,16 @@ func (b *opsHTTPBody) Read(p []byte) (int, error) {
 		}
 		safeBodyObserve(func() { b.add(int64(n), status) })
 	}
-	if !b.terminal {
+	// Preserve a physical EOF even when Close won the race to record body end.
+	if err == io.EOF && !b.eof {
+		b.eof = true
+		safeBodyObserve(func() { b.complete(true) })
+	}
+	if !b.terminal && !b.closing {
 		switch {
-		case err == io.EOF:
+		// A detached scanner can observe cancellation before Close.
+		case err == io.EOF || (err != nil && b.protocolComplete()):
 			b.terminal = true
-			b.eof = true
-			safeBodyObserve(func() { b.complete(true) })
 			if b.done != nil {
 				safeBodyObserve(func() { b.done(nil) })
 			}
@@ -156,24 +160,32 @@ func (b *opsHTTPBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (b *opsHTTPBody) protocolComplete() (complete bool) {
+	if b.isComplete != nil {
+		safeBodyObserve(func() { complete = b.isComplete() })
+	}
+	return
+}
+
 func (b *opsHTTPBody) Close() error {
+	// Publish close intent before interrupting Read. Never hold mu across I/O.
+	b.mu.Lock()
+	b.closing = true
+	b.mu.Unlock()
 	err := b.body.Close()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.terminal {
 		b.terminal = true
-		if err != nil && b.readErr != nil {
-			safeBodyObserve(b.readErr)
-		}
-		if err == nil && b.isComplete != nil {
-			safeBodyObserve(func() { b.eof = b.isComplete() })
-		}
-		if b.eof {
+		if b.eof || b.protocolComplete() {
 			safeBodyObserve(func() { b.complete(false) })
 			if b.done != nil {
 				safeBodyObserve(func() { b.done(nil) })
 			}
 			return err
+		}
+		if err != nil && b.readErr != nil {
+			safeBodyObserve(b.readErr)
 		}
 		safeBodyObserve(func() { b.add(0, "partial") })
 		if b.done != nil {

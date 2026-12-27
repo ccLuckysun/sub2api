@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"time"
@@ -15,7 +17,8 @@ import (
 )
 
 const (
-	maxProjectionCandidates = 64 // < 12 KiB even with full-length resource names and int64 key IDs
+	OpsProjectionMaxBytes   = 16 * 1024
+	maxProjectionCandidates = 64
 	maxProjectionRows       = 10000
 )
 
@@ -24,7 +27,25 @@ var (
 	projectionSecret         = regexp.MustCompile(`sk-[a-z0-9-]{8,}`)
 	projectionSlot           = regexp.MustCompile(`^Acct#[0-9a-f]{8}$`)
 	errProjectionUnavailable = errors.New("ops projection unavailable")
+	projectionID             = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+	// Match the client's Selector redaction guard in addition to its ID alphabet.
+	sensitiveProjectionID = regexp.MustCompile(`(?i)sk-[a-z0-9._-]{8,}|(?:^|[^a-z0-9_-])(?:pass(?:word|wd)|token|secret|api[_-]?key|authorization|access[_-]?token|refresh[_-]?token):.|(?:^|[^0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:[^0-9]|$)`)
+	projectionIPPart      = regexp.MustCompile(`(?i)[0-9a-f:]+`)
 )
+
+// ValidOpsProjectionID uses the same boundary for selectors and exported correlation IDs.
+func ValidOpsProjectionID(value string) bool {
+	if !projectionID.MatchString(value) || value == "." || value == ".." || sensitiveProjectionID.MatchString(value) {
+		return false
+	}
+	for _, part := range projectionIPPart.FindAllString(value, -1) {
+		if ip, err := netip.ParseAddr(part); err == nil && ip.Is6() {
+			return false
+		}
+	}
+	return true
+}
 
 // The ring uses a private envelope. Neither raw initial IDs nor projection
 // metadata become fields of the existing admin response.
@@ -66,6 +87,16 @@ func (w *OpsSampleWriter) ringSample(s monitoring.OpsSample) opsRingSample {
 	return row
 }
 
+// OpsProjectionReader adds read-only SQL enrichment to a ring snapshot.
+type OpsProjectionReader struct {
+	writer *OpsSampleWriter
+	db     *sql.DB
+}
+
+func NewOpsProjectionReader(writer *OpsSampleWriter, db *sql.DB) *OpsProjectionReader {
+	return &OpsProjectionReader{writer: writer, db: db}
+}
+
 // Only the following allowlisted DTOs may reach the internal HTTP endpoint.
 type OpsProjectionResponse struct {
 	SchemaVersion      string                `json:"schema_version"`
@@ -83,15 +114,19 @@ type projectionCandidate struct {
 	HTTPStatus *int      `json:"http_status"`
 }
 
-type requestProjection struct {
-	Pod                  string  `json:"pod"`
-	Node                 string  `json:"node"`
-	EndpointClass        string  `json:"endpoint_class"`
-	Protocol             string  `json:"protocol"`
-	HTTPStatus           int     `json:"http_status"`
-	StreamTerminalStatus string  `json:"stream_terminal_status"`
-	FailureReasonCode    *string `json:"failure_reason_code"`
-	Phases               struct {
+type projectionDetails struct {
+	Result                  string                 `json:"result"`
+	StreamTerminalFrameSeen *bool                  `json:"stream_terminal_frame_seen"`
+	StreamOutcome           string                 `json:"stream_outcome"`
+	FailureCode             *string                `json:"failure_code"`
+	PromptCache             *projectionPromptCache `json:"prompt_cache"`
+	Timing                  struct {
+		HeadersEndMs *int64 `json:"headers_end_ms"`
+		TotalMs      *int   `json:"total_ms"`
+	} `json:"timing_ms"`
+	EndpointClass string  `json:"endpoint_class"`
+	Protocol      *string `json:"protocol"`
+	Phases        struct {
 		BodyRead *int `json:"body_read"`
 		Wait     *int `json:"wait"`
 		Gateway  *int `json:"gateway"`
@@ -108,7 +143,16 @@ type requestProjection struct {
 		ResponseBytes *int64 `json:"response_bytes"`
 		StreamEOFSeen *bool  `json:"stream_eof_seen"`
 	} `json:"bytes"`
-	AccountPool struct {
+}
+
+type requestProjection struct {
+	Pod  string `json:"pod"`
+	Node string `json:"node"`
+	projectionDetails
+	HTTPStatus           int     `json:"http_status"`
+	StreamTerminalStatus string  `json:"stream_terminal_status"`
+	FailureReasonCode    *string `json:"failure_reason_code"`
+	AccountPool          struct {
 		Attempts          int     `json:"attempts"`
 		AccountSwitches   int     `json:"account_switches"`
 		InitialSlot       *string `json:"initial_slot_anon"`
@@ -144,66 +188,48 @@ func observedCount[T ~int | ~int64](n *T) *T {
 	return nil
 }
 
-func (s opsRingSample) candidate() projectionCandidate {
-	c := projectionCandidate{Time: s.ObservedAt.UTC(), Pod: "unknown"}
-	if s.Node != nil {
-		c.Pod = projectionName(*s.Node)
+func (s opsRingSample) pod() string {
+	if s.Node == nil {
+		return "unknown"
 	}
-	if s.APIKeyID != nil && *s.APIKeyID > 0 {
-		ref := "K" + strconv.FormatInt(*s.APIKeyID, 10)
-		c.KeyRef = &ref
-	}
-	if s.HTTPStatus != nil && *s.HTTPStatus >= 100 && *s.HTTPStatus <= 599 {
-		c.HTTPStatus = s.HTTPStatus
-	}
-	return c
+	return projectionName(*s.Node)
 }
 
-func (s opsRingSample) project(c projectionCandidate, salt string) *requestProjection {
-	if c.HTTPStatus == nil || s.EndpointClass == nil || (*s.EndpointClass != "responses" && *s.EndpointClass != "chat") {
+func projectionRef(prefix string, id *int64) *string {
+	if id == nil || *id <= 0 {
 		return nil
 	}
-	p := &requestProjection{Pod: c.Pod, Node: "unknown", HTTPStatus: *c.HTTPStatus,
-		EndpointClass: *s.EndpointClass, Protocol: "http", StreamTerminalStatus: "unknown"}
+	return new(prefix + strconv.FormatInt(*id, 10))
+}
+
+func (s opsRingSample) httpStatus() *int {
+	if s.HTTPStatus == nil || *s.HTTPStatus < 100 || *s.HTTPStatus > 599 {
+		return nil
+	}
+	return s.HTTPStatus
+}
+
+func (s opsRingSample) candidate() projectionCandidate {
+	return projectionCandidate{Time: s.ObservedAt.UTC(), Pod: s.pod(), KeyRef: projectionRef("K", s.APIKeyID), HTTPStatus: s.httpStatus()}
+}
+
+func (s opsRingSample) details() projectionDetails {
+	p := projectionDetails{EndpointClass: "other"}
+	if s.EndpointClass != nil && (*s.EndpointClass == "responses" || *s.EndpointClass == "chat") {
+		p.EndpointClass = *s.EndpointClass
+	}
 	if s.Meta != nil {
 		switch s.Meta.Protocol {
 		case "http", "https", "ws", "wss", "websocket", "sse":
-			p.Protocol = s.Meta.Protocol
-		default:
-			return nil
+			p.Protocol = &s.Meta.Protocol
 		}
-		p.Node = projectionName(s.Meta.Node)
-		switch s.Meta.Terminal {
-		case "completed", "client_abort_during_response", "upstream_read_timeout", "stream_error":
-			p.StreamTerminalStatus = s.Meta.Terminal
-		}
+		p.StreamTerminalFrameSeen = s.Meta.StreamTerminalFrameSeen
 		p.Bytes.StreamEOFSeen = s.Meta.StreamEOFSeen
-		p.AccountPool.AccountSwitches = max(0, s.Meta.AccountSwitches)
-		p.AccountPool.CooldownTriggered = s.Meta.CooldownTriggered
-		if len(salt) >= 16 {
-			if s.InitialSlot != nil && projectionSlot.MatchString(*s.InitialSlot) {
-				p.AccountPool.InitialSlot = s.InitialSlot
-			}
-			if s.FinalSlot != nil && projectionSlot.MatchString(*s.FinalSlot) {
-				p.AccountPool.FinalSlot = s.FinalSlot
-			}
-		}
 	}
-	if s.FailureReason != nil {
-		p.FailureReasonCode = projectionFailure(*s.FailureReason)
-		// Upstream rate limits can also be HTTP 529 or in-band errors.
-		if *s.FailureReason == "upstream_rate_limit" && s.UpstreamStatus != nil && *s.UpstreamStatus == 429 {
-			p.FailureReasonCode = projectionFailure("upstream_429")
-		}
-		switch *s.FailureReason {
-		case "client_abort_during_response", "upstream_read_timeout", "stream_error":
-			p.StreamTerminalStatus = *s.FailureReason
-		}
-	}
-	if p.FailureReasonCode == nil || *p.FailureReasonCode == "unknown" {
-		if p.StreamTerminalStatus != "unknown" {
-			p.FailureReasonCode = projectionFailure(p.StreamTerminalStatus)
-		}
+	s.projectOutcome(&p)
+	p.Timing.TotalMs = observedCount(s.TotalMs)
+	if n := observedCount(s.HeadersEndMs); n != nil {
+		p.Timing.HeadersEndMs = new(int64(*n))
 	}
 	p.Phases.BodyRead = observedCount(s.BodyReadMs)
 	p.Phases.Wait = observedCount(s.WaitMs)
@@ -216,9 +242,6 @@ func (s opsRingSample) project(c projectionCandidate, salt string) *requestProje
 	p.TTFT.FirstContentToken = observedCount(s.FirstContentTokenMs)
 	p.Bytes.RequestBytes = observedCount(s.BytesInWire)
 	p.Bytes.ResponseBytes = observedCount(s.BytesRespDownstream)
-	if s.AttemptCount != nil {
-		p.AccountPool.Attempts = max(0, *s.AttemptCount)
-	}
 	if s.Meta != nil {
 		if s.Meta.BodyMissing {
 			p.Phases.BodyRead, p.Phases.Wait = nil, nil
@@ -236,9 +259,106 @@ func (s opsRingSample) project(c projectionCandidate, salt string) *requestProje
 	return p
 }
 
+func (s opsRingSample) projectOutcome(p *projectionDetails) {
+	p.Result, p.StreamOutcome = "unknown", "unknown"
+	if s.Result != nil {
+		switch *s.Result {
+		case "success", "ok":
+			p.Result = "success"
+		case "client_abort", "aborted":
+			p.Result = "aborted"
+		case "failed", "failure", "upstream_error", "timeout", "gateway_error", "rejected":
+			p.Result = "failed"
+		}
+	}
+	if s.Meta != nil {
+		switch s.Meta.Terminal {
+		case "completed", "upstream_read_timeout", "client_abort_during_response", "stream_error":
+			p.StreamOutcome = s.Meta.Terminal
+		}
+	}
+	reason := ""
+	if s.FailureReason != nil {
+		reason = *s.FailureReason
+		p.FailureCode = projectionFailure(reason)
+		if reason == "upstream_rate_limit" && s.UpstreamStatus != nil && *s.UpstreamStatus == 429 {
+			p.FailureCode = new("upstream_429")
+		}
+	}
+	// Older ring entries conflate a teardown read error with a business
+	// failure. Only explicit failure evidence overrides a successful result.
+	switch {
+	case reason == "upstream_read_timeout" || p.StreamOutcome == "upstream_read_timeout":
+		p.StreamOutcome = "upstream_read_timeout"
+	case reason == "client_abort_during_response" || p.StreamOutcome == "client_abort_during_response":
+		p.StreamOutcome = "client_abort_during_response"
+	case reason == "stream_error":
+		p.StreamOutcome = "stream_error"
+	case p.Result == "success":
+		if p.StreamTerminalFrameSeen != nil && *p.StreamTerminalFrameSeen {
+			p.StreamOutcome = "completed"
+		} else if p.StreamOutcome == "stream_error" || p.StreamTerminalFrameSeen != nil {
+			p.StreamOutcome = "unknown"
+		}
+		p.FailureCode = nil
+		return
+	case p.Result == "aborted" && reason != "client_abort_during_body_read":
+		p.StreamOutcome = "client_abort_during_response"
+	case p.Result == "failed" && (p.StreamOutcome == "completed" || (p.StreamTerminalFrameSeen != nil && *p.StreamTerminalFrameSeen)):
+		p.StreamOutcome = "stream_error"
+	}
+	switch p.StreamOutcome {
+	case "upstream_read_timeout", "client_abort_during_response", "stream_error":
+		if p.StreamOutcome != "stream_error" || p.FailureCode == nil || *p.FailureCode == "unknown" {
+			p.FailureCode = new(p.StreamOutcome)
+		}
+	}
+}
+
+func (s opsRingSample) slots(salt string) (initial, final *string) {
+	if len(salt) < 16 {
+		return nil, nil
+	}
+	if s.InitialSlot != nil && projectionSlot.MatchString(*s.InitialSlot) {
+		initial = s.InitialSlot
+	}
+	if s.FinalSlot != nil && projectionSlot.MatchString(*s.FinalSlot) {
+		final = s.FinalSlot
+	}
+	return initial, final
+}
+
+func (s opsRingSample) project(c projectionCandidate, salt string) *requestProjection {
+	d := s.details()
+	if s.Meta == nil {
+		// Preserve the original HTTP default for legacy v1 snapshots.
+		d.Protocol = new("http")
+	}
+	if c.HTTPStatus == nil || d.EndpointClass == "other" || d.Protocol == nil {
+		return nil
+	}
+	p := &requestProjection{projectionDetails: d, Pod: c.Pod, Node: "unknown", HTTPStatus: *c.HTTPStatus,
+		StreamTerminalStatus: d.StreamOutcome, FailureReasonCode: d.FailureCode}
+	if s.Meta != nil {
+		p.Node = projectionName(s.Meta.Node)
+		p.AccountPool.AccountSwitches = max(0, s.Meta.AccountSwitches)
+		p.AccountPool.CooldownTriggered = s.Meta.CooldownTriggered
+		p.AccountPool.InitialSlot, p.AccountPool.FinalSlot = s.slots(salt)
+	}
+	if s.AttemptCount != nil {
+		p.AccountPool.Attempts = max(0, *s.AttemptCount)
+	}
+	return p
+}
+
+func (w *OpsSampleWriter) RequestProjection(ctx context.Context, kind, value string, minutes int) (*OpsProjectionResponse, error) {
+	return NewOpsProjectionReader(w, nil).RequestProjection(ctx, kind, value, minutes)
+}
+
 // RequestProjection scans a single bounded LRANGE snapshot. The admin query's
 // fuzzy match and result limit could hide a reused ID. Never stop at one hit.
-func (w *OpsSampleWriter) RequestProjection(ctx context.Context, kind, value string, minutes int) (*OpsProjectionResponse, error) {
+func (r *OpsProjectionReader) RequestProjection(ctx context.Context, kind, value string, minutes int) (*OpsProjectionResponse, error) {
+	w := r.writer
 	now := time.Now().UTC()
 	out := &OpsProjectionResponse{SchemaVersion: "1.0", ObservedAt: now, SampleSourceStatus: "ok",
 		MatchStatus: "not_found", Candidates: []projectionCandidate{}}
@@ -299,6 +419,7 @@ func (w *OpsSampleWriter) RequestProjection(ctx context.Context, kind, value str
 		if (out.Projection.Pod == "unknown" || out.Projection.Node == "unknown") && out.SampleSourceStatus == "ok" {
 			out.SampleSourceStatus = "partial"
 		}
+		out.Projection.PromptCache = r.promptCaches(ctx, []opsRingSample{first})[0]
 		out.MatchStatus = "unique_match"
 		out.Candidates = []projectionCandidate{}
 	default:

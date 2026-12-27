@@ -68,17 +68,18 @@ type OpsSample struct {
 // The recorder's histograms include zeroes for stages that were never entered.
 // Keep absence separate from measured sub-millisecond durations.
 type OpsProjectionMeta struct {
-	BodyMissing       bool   `json:"body_missing,omitempty"`
-	SendMissing       bool   `json:"send_missing,omitempty"`
-	HeadersMissing    bool   `json:"headers_missing,omitempty"`
-	FinishMissing     bool   `json:"finish_missing,omitempty"`
-	InitialAccountID  int64  `json:"-"`
-	Node              string `json:"node,omitempty"`
-	Protocol          string `json:"protocol"`
-	Terminal          string `json:"terminal"`
-	StreamEOFSeen     *bool  `json:"stream_eof_seen,omitempty"`
-	AccountSwitches   int    `json:"account_switches"`
-	CooldownTriggered bool   `json:"cooldown_triggered"`
+	BodyMissing             bool   `json:"body_missing,omitempty"`
+	SendMissing             bool   `json:"send_missing,omitempty"`
+	HeadersMissing          bool   `json:"headers_missing,omitempty"`
+	FinishMissing           bool   `json:"finish_missing,omitempty"`
+	InitialAccountID        int64  `json:"-"`
+	Node                    string `json:"node,omitempty"`
+	Protocol                string `json:"protocol"`
+	Terminal                string `json:"terminal"`
+	StreamTerminalFrameSeen *bool  `json:"stream_terminal_frame_seen,omitempty"`
+	StreamEOFSeen           *bool  `json:"stream_eof_seen,omitempty"`
+	AccountSwitches         int    `json:"account_switches"`
+	CooldownTriggered       bool   `json:"cooldown_triggered"`
 }
 
 // OpsSampleSink accepts an immutable sample without waiting for queue space,

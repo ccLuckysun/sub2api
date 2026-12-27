@@ -1055,7 +1055,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	state.IncludeUsage = true
 
 	var usage OpenAIUsage
-	streamOps := newOpenAIStreamOps(nil, c)
+	streamOps := newOpenAIHTTPStreamOps(nil, c, resp)
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
@@ -1146,6 +1146,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
+			streamOps.rec.MarkResponseTerminalFrameFor(streamOps.handle)
 			terminalEventType = strings.TrimSpace(event.Type)
 			if event.Usage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)

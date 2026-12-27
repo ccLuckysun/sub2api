@@ -151,14 +151,17 @@ func TestOpsProjectionPrivacyAndPhases(t *testing.T) {
 	require.NotEqual(t, *p.AccountPool.InitialSlot, *p.AccountPool.FinalSlot)
 	data, err := json.Marshal(out)
 	require.NoError(t, err)
-	for _, bad := range []string{"fixture", "192.0.2.1", "example.invalid", "81818181", "91919191", "headers_end", "account_id", "error_message", "request_id", "api_key", "client_ip", "upstream_url", "turn_state", "prompt_cache"} {
+	for _, bad := range []string{"fixture", "192.0.2.1", "example.invalid", "81818181", "91919191", "account_id", "error_message", "request_id", "api_key", "client_ip", "upstream_url", "turn_state"} {
 		require.NotContains(t, string(data), bad)
 	}
 	var root map[string]any
 	require.NoError(t, json.Unmarshal(data, &root))
 	require.Len(t, root, 6)
 	fields := root["projection"].(map[string]any)
-	require.Len(t, fields, 12)
+	require.Len(t, fields, 18)
+	require.NotContains(t, fields, "failure_stage")
+	require.Nil(t, fields["prompt_cache"])
+	require.Equal(t, 91.0, fields["timing_ms"].(map[string]any)["headers_end_ms"])
 	require.Equal(t, map[string]any{"body_read": 1.0, "wait": 2.0, "gateway": 3.0, "upstream": 4.0, "response": 5.0, "finish": 6.0}, fields["phases_ms"])
 	require.Equal(t, map[string]any{"upstream_first_byte": 91.0, "first_content_token": 92.0}, fields["ttft_ms"])
 	require.Equal(t, map[string]any{"request_bytes": 100.0, "response_bytes": 200.0, "stream_eof_seen": false}, fields["bytes"])
@@ -177,6 +180,7 @@ func TestOpsProjectionPrivacyAndPhases(t *testing.T) {
 func TestOpsProjectionAllowlist(t *testing.T) {
 	s := projectionSample(t)
 	w := newOpsSampleWriterWithStore(nil, 100, 1)
+	s.Result = nil // Legacy samples without a result retain their allowlisted terminal value.
 	for _, terminal := range []string{"completed", "client_abort_during_response", "stream_error", "upstream_read_timeout", "unknown"} {
 		s.Projection.Terminal = terminal
 		row := w.ringSample(s)

@@ -525,6 +525,86 @@ func TestOpsHTTPInterruptedReadPreservesCompletedClose(t *testing.T) {
 	require.Equal(t, 1.0, metricWithLabels(t, all, "sub2api_metric_coverage_ratio", map[string]string{"kind": "bytes"}).gauge)
 }
 
+type interruptedResponse struct {
+	started, interrupt, readDone chan struct{}
+	stop                         sync.Once
+	err                          error
+}
+
+func (r *interruptedResponse) Read([]byte) (int, error) {
+	close(r.started)
+	<-r.interrupt
+	return 0, r.err
+}
+
+func (r *interruptedResponse) Close() error {
+	r.stop.Do(func() { close(r.interrupt) })
+	// Force the reverse ordering: observed Read returns before underlying Close.
+	<-r.readDone
+	return nil
+}
+
+func TestOpsHTTPReadReturnsDuringClose(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		err                error
+		frame, cancelFirst bool
+		result, outcome    string
+	}{
+		{"close", http.ErrBodyReadAfterClose, true, false, "success", "completed"},
+		{"cancel", context.Canceled, true, true, "success", "completed"},
+		{"eof", io.EOF, true, false, "success", "completed"},
+		{"close_without_frame", io.ErrClosedPipe, false, false, "success", "unknown"},
+		{"legacy_success", io.ErrUnexpectedEOF, false, true, "success", "unknown"},
+		{"interrupted", io.ErrUnexpectedEOF, false, true, "upstream_error", "stream_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRecorderHarness(t)
+			var sample OpsSample
+			h.r.sampleSink = sampleSinkFunc(func(s OpsSample) bool { sample = s; return true })
+			h.body()
+			a := h.send()
+			handle := a.candidate
+			h.response(a, 200, true)
+			raw := &interruptedResponse{started: make(chan struct{}), interrupt: make(chan struct{}), readDone: make(chan struct{}), err: tc.err}
+			body := ObserveResponseBody(h.r, a, handle, raw)
+			go func() {
+				defer close(raw.readDone)
+				if _, err := body.Read(make([]byte, 1)); err != tc.err {
+					t.Errorf("read error changed: %v", err)
+				}
+			}()
+			<-raw.started
+			if tc.frame {
+				h.r.MarkResponseCompleteFor(handle)
+			}
+			if tc.cancelFirst {
+				raw.stop.Do(func() { close(raw.interrupt) })
+				<-raw.readDone
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- body.Close() }()
+			select {
+			case err := <-closed:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("Close must not lock across I/O")
+			}
+			require.Equal(t, tc.frame, h.r.ResponseCompleted())
+			require.Equal(t, tc.cancelFirst && !tc.frame, h.r.ResponseReadErr())
+			if tc.frame {
+				require.NoError(t, handle.bodyErr)
+				require.Equal(t, "complete", h.r.bytes["resp_upstream"].status)
+			}
+			h.end(a, tc.result, "", FailureEvidence{}, true)
+			h.r.Finalize(FinalizeInput{Status: 200})
+			require.Equal(t, tc.frame, *sample.Projection.StreamTerminalFrameSeen)
+			require.Equal(t, tc.err == io.EOF, *sample.Projection.StreamEOFSeen)
+			require.Equal(t, tc.outcome, sample.Projection.Terminal)
+		})
+	}
+}
+
 type opsHTTPAtomicBody struct{ reads, closes atomic.Int64 }
 
 func (b *opsHTTPAtomicBody) Read(p []byte) (int, error) { b.reads.Add(1); return copy(p, "x"), nil }
@@ -647,7 +727,7 @@ func TestOpsHTTPResponseProtocolCompletion(t *testing.T) {
 		{name: "terminal event", want: "complete"},
 		{name: "broken stream", readErr: io.ErrUnexpectedEOF, want: "partial"},
 		{name: "client abort", abort: true, want: "partial"},
-		{name: "failed close", closeErr: io.ErrClosedPipe, want: "partial"},
+		{name: "failed close after terminal", closeErr: io.ErrClosedPipe, want: "complete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newRecorderHarness(t)
