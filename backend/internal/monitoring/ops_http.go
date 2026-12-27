@@ -33,7 +33,7 @@ func ObserveRequestBody(rec *OpsRecorder, body io.ReadCloser) io.ReadCloser {
 	}
 	return &opsHTTPBody{body: body, direction: "req_upstream",
 		add:      func(n int64, status string) { rec.AddBytes("req_upstream", n, status) },
-		complete: func() { rec.MarkBytesComplete("req_upstream") },
+		complete: func(bool) { rec.MarkBytesComplete("req_upstream") },
 	}
 }
 
@@ -71,10 +71,10 @@ func ObserveResponseBody(rec *OpsRecorder, attempt *OpsAttempt, handle *OpsRespo
 	if observed, ok := body.(OpsObservation); ok && observed.OpsObservationDirection() == "resp_upstream" {
 		return body
 	}
-	handle = rec.beginResponse(handle)
+	handle = rec.beginResponse(handle, true)
 	return &opsHTTPBody{body: body, direction: "resp_upstream", handle: handle,
 		add:        func(n int64, status string) { rec.addResponseBytes(handle, n, status) },
-		complete:   func() { rec.completeResponseBytes(handle) },
+		complete:   func(eof bool) { rec.completeResponseBytes(handle, eof) },
 		isComplete: func() bool { return rec.ResponseCompletedFor(handle) },
 		readErr:    func() { rec.MarkResponseReadErrorFor(handle) },
 		firstByte:  func() { attempt.NoteFirstByteFor(handle) },
@@ -102,7 +102,7 @@ type opsHTTPBody struct {
 	mu                   sync.Mutex // serializes observation events, never held during I/O
 	terminal, first, eof bool
 	add                  func(int64, string)
-	complete             func()
+	complete             func(bool)
 	isComplete           func() bool
 	readErr              func()
 	firstByte            func()
@@ -136,7 +136,7 @@ func (b *opsHTTPBody) Read(p []byte) (int, error) {
 		case err == io.EOF:
 			b.terminal = true
 			b.eof = true
-			safeBodyObserve(b.complete)
+			safeBodyObserve(func() { b.complete(true) })
 			if b.done != nil {
 				safeBodyObserve(func() { b.done(nil) })
 			}
@@ -169,7 +169,7 @@ func (b *opsHTTPBody) Close() error {
 			safeBodyObserve(func() { b.eof = b.isComplete() })
 		}
 		if b.eof {
-			safeBodyObserve(b.complete)
+			safeBodyObserve(func() { b.complete(false) })
 			if b.done != nil {
 				safeBodyObserve(func() { b.done(nil) })
 			}

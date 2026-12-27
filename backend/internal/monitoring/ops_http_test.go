@@ -339,7 +339,7 @@ func TestOpsHTTPObservationPanicsPreserveIO(t *testing.T) {
 	require.True(t, ended)
 	require.Equal(t, 1, earlyRaw.closes)
 	eof := ObserveResponseBody(h.r, nil, nil, &opsScriptBody{results: []opsBodyResult{{"", io.EOF}}}).(*opsHTTPBody)
-	eof.complete = func() { panic("complete upgrade failed") }
+	eof.complete = func(bool) { panic("complete upgrade failed") }
 	ended = false
 	eof.done = func(err error) { require.NoError(t, err); ended = true }
 	require.NotPanics(t, func() { _, err = eof.Read(buf) })

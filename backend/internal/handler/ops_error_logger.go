@@ -1865,7 +1865,7 @@ func syncOpsRecorderFromErrorResponse(c *gin.Context, w *opsCaptureWriter) {
 				}
 			}
 			res, reason, ev := monitoring.ClassifyStreamFailure(upSt, streamErr.IntendedStatus, sCode)
-			rec.MarkFailureIfUnset(res, reason, ev)
+			rec.MarkStreamFailure(res, reason, ev)
 		}
 	}
 
@@ -1878,7 +1878,7 @@ func syncOpsRecorderFromErrorResponse(c *gin.Context, w *opsCaptureWriter) {
 			pCode = strings.TrimSpace(parsed.ErrorType)
 		}
 		res, reason, ev := monitoring.ClassifyStreamFailure(parsed.StatusCode, 0, pCode)
-		rec.MarkFailureIfUnset(res, reason, ev)
+		rec.MarkStreamFailure(res, reason, ev)
 	}
 
 	if status >= 400 || parsed.StreamFailure || hasStreamErr {

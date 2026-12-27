@@ -373,7 +373,7 @@ func markOpsStreamError(c *gin.Context, streamErr OpsStreamError) {
 	}
 	if streamErr.UpstreamStatus >= 400 || streamErr.IntendedStatus >= 400 || code != "" || strings.TrimSpace(streamErr.Message) != "" {
 		res, reason, ev := monitoring.ClassifyStreamFailure(streamErr.UpstreamStatus, streamErr.IntendedStatus, code)
-		rec.MarkFailureIfUnset(res, reason, ev)
+		rec.MarkStreamFailure(res, reason, ev)
 	}
 }
 

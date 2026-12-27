@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/monitoring"
 	"github.com/redis/go-redis/v9"
 )
@@ -106,6 +107,8 @@ func (s *redisOpsSampleRingStore) List(ctx context.Context, maxItems int) ([]str
 // idempotent lifecycle operations.
 type OpsSampleWriter struct {
 	store                      opsSampleRingStore
+	projectionEnabled          bool
+	projectionSalt             string
 	maxItems                   int
 	ttlHours                   int
 	ttl                        time.Duration
@@ -143,16 +146,19 @@ func newOpsSampleWriterWithStore(store opsSampleRingStore, maxItems, ttlHours in
 	if ttlHours <= 0 {
 		ttlHours = DefaultOpsSampleTTLHours
 	}
+	projection := config.LoadOpsProjection()
 	return &OpsSampleWriter{
-		store:    store,
-		maxItems: maxItems,
-		ttlHours: ttlHours,
-		ttl:      time.Duration(ttlHours) * time.Hour,
-		logger:   slog.Default(),
-		queue:    make(chan monitoring.OpsSample, OpsSampleQueueSize),
-		events:   make(chan opsSampleDropEvent, 64),
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		projectionEnabled: projection.Token != "",
+		store:             store,
+		projectionSalt:    projection.Salt,
+		maxItems:          maxItems,
+		ttlHours:          ttlHours,
+		ttl:               time.Duration(ttlHours) * time.Hour,
+		logger:            slog.Default(),
+		queue:             make(chan monitoring.OpsSample, OpsSampleQueueSize),
+		events:            make(chan opsSampleDropEvent, 64),
+		stop:              make(chan struct{}),
+		done:              make(chan struct{}),
 	}
 }
 
@@ -270,7 +276,7 @@ func (w *OpsSampleWriter) run() {
 		}
 		payloads := make([]any, 0, len(batch))
 		for _, item := range batch {
-			raw, err := json.Marshal(item)
+			raw, err := json.Marshal(w.ringSample(item))
 			if err != nil {
 				w.drop("marshal_error", 1, err)
 				continue
