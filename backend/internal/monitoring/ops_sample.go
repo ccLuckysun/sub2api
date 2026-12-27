@@ -8,6 +8,10 @@ import "time"
 // prefixes it with "client:" (or "local:" + RequestID as the fallback).
 // Callers must not mutate pointer values after submission.
 type OpsSample struct {
+	// Kept out of the admin response. Only the asynchronous writer serializes
+	// projection metadata, replacing the initial account ID with a keyed slot.
+	Projection *OpsProjectionMeta `json:"-"`
+
 	ObservedAt                time.Time  `json:"observed_at"`
 	RequestID                 string     `json:"request_id"`
 	ClientRequestID           *string    `json:"client_request_id,omitempty"`
@@ -58,6 +62,23 @@ type OpsSample struct {
 	BytesRespUpstreamSource   *string    `json:"bytes_resp_upstream_source,omitempty"`
 	BytesRespDownstreamSource *string    `json:"bytes_resp_downstream_source,omitempty"`
 	CreatedAt                 *time.Time `json:"created_at,omitempty"`
+}
+
+// OpsProjectionMeta carries only observations not already in OpsSample.
+// The recorder's histograms include zeroes for stages that were never entered.
+// Keep absence separate from measured sub-millisecond durations.
+type OpsProjectionMeta struct {
+	BodyMissing       bool   `json:"body_missing,omitempty"`
+	SendMissing       bool   `json:"send_missing,omitempty"`
+	HeadersMissing    bool   `json:"headers_missing,omitempty"`
+	FinishMissing     bool   `json:"finish_missing,omitempty"`
+	InitialAccountID  int64  `json:"-"`
+	Node              string `json:"node,omitempty"`
+	Protocol          string `json:"protocol"`
+	Terminal          string `json:"terminal"`
+	StreamEOFSeen     *bool  `json:"stream_eof_seen,omitempty"`
+	AccountSwitches   int    `json:"account_switches"`
+	CooldownTriggered bool   `json:"cooldown_triggered"`
 }
 
 // OpsSampleSink accepts an immutable sample without waiting for queue space,

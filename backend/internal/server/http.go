@@ -66,6 +66,7 @@ func ProvideRouter(
 	installObservability(r, cfg, metricsMiddleware, opsRuntime)
 	r.Use(lifecycleMiddleware(state))
 	configureTrustedProxies(r, cfg.Server)
+	registerOpsProjection(r, opsRuntime)
 
 	// Wire up websearch Manager builder so it initializes on startup and rebuilds on config save.
 	settingService.SetWebSearchManagerBuilder(context.Background(), func(cfg *service.WebSearchEmulationConfig, proxyURLs map[int64]string) {

@@ -246,6 +246,9 @@ func AttemptFromContext(ctx context.Context) *OpsAttempt {
 
 var opsRequestSequence atomic.Uint64
 
+// The legacy Node field holds the hostname (pod in Kubernetes).
+var opsClusterNode = os.Getenv("NODE_NAME")
+
 var opsSampleNode = func() string {
 	name, err := os.Hostname()
 	if err != nil || name == "" {
@@ -299,6 +302,10 @@ type OpsRecorder struct {
 	aborts                       map[string]bool
 	bytes                        map[string]byteObservation
 	attempts                     []*OpsAttempt
+	initialAccountID             int64
+	accountSwitches              int
+	cooldownTriggered            atomic.Bool
+	streamFailure                bool
 }
 
 func (r *OpsRecorder) AttachMeta(m OpsRequestMeta) {
@@ -600,12 +607,12 @@ func (r *OpsRecorder) BeginResponse(handle *OpsResponse) *OpsResponse {
 	if r == nil {
 		return nil
 	}
-	return r.beginResponse(handle)
+	return r.beginResponse(handle, false)
 }
 
 // beginResponse binds the decoded body to its physical identity. Only the
 // latest response supplies the status of the cumulative upstream byte count.
-func (r *OpsRecorder) beginResponse(handle *OpsResponse) *OpsResponse {
+func (r *OpsRecorder) beginResponse(handle *OpsResponse, httpBody bool) *OpsResponse {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if handle == nil || handle.owner != r || handle.bodyBound {
@@ -613,6 +620,7 @@ func (r *OpsRecorder) beginResponse(handle *OpsResponse) *OpsResponse {
 		handle = &OpsResponse{owner: r}
 	}
 	handle.bodyBound = true
+	handle.httpBody = httpBody
 	if !r.finalized && r.activeResp != handle {
 		r.activeResp = handle
 		if handle.completed && r.abortStage == "" {
@@ -725,10 +733,11 @@ func (r *OpsRecorder) addResponseBytes(h *OpsResponse, n int64, status string) {
 	r.addBytes("resp_upstream", n, status)
 }
 
-func (r *OpsRecorder) completeResponseBytes(h *OpsResponse) {
+func (r *OpsRecorder) completeResponseBytes(h *OpsResponse, eof bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.finalized && h == r.activeResp && !h.readErr {
+		h.eofSeen = eof
 		r.markBytesComplete("resp_upstream")
 	}
 }
@@ -762,6 +771,9 @@ func (r *OpsRecorder) StartAttempt(account string) *OpsAttempt {
 	defer r.mu.Unlock()
 	if r.finalized {
 		return nil
+	}
+	if len(r.attempts) == 0 {
+		r.initialAccountID = r.meta.AccountID
 	}
 	a := &OpsAttempt{rec: r, account: r.accounts.Label(account)}
 	r.attempts = append(r.attempts, a)
@@ -885,8 +897,20 @@ func (r *OpsRecorder) MarkSwitch() {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.finalized && r.metrics.AccountSwitches != nil {
+	if r.finalized {
+		return
+	}
+	r.accountSwitches++
+	if r.metrics.AccountSwitches != nil {
 		r.metrics.AccountSwitches.Inc()
+	}
+}
+
+// MarkCooldown is called only after an account cooldown was actually written.
+// Detached work without a recorder (or after the snapshot) cannot change a sample.
+func (r *OpsRecorder) MarkCooldown() {
+	if r != nil {
+		r.cooldownTriggered.Store(true)
 	}
 }
 
@@ -918,15 +942,29 @@ func (r *OpsRecorder) MarkFailure(result, reason string, ev FailureEvidence) {
 	r.failureAt = r.now()
 }
 
+// MarkStreamFailure preserves explicit in-band stream evidence even if the
+// last attempt already supplied a more specific failure reason.
+func (r *OpsRecorder) MarkStreamFailure(result, reason string, ev FailureEvidence) {
+	r.markFailureIfUnset(result, reason, ev, true)
+}
+
 // MarkFailureIfUnset records a request-path failure only when no earlier
 // failure has been recorded, preserving higher-specificity root causes.
 func (r *OpsRecorder) MarkFailureIfUnset(result, reason string, ev FailureEvidence) {
+	r.markFailureIfUnset(result, reason, ev, false)
+}
+
+func (r *OpsRecorder) markFailureIfUnset(result, reason string, ev FailureEvidence, stream bool) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.finalized || r.failureResult != "" {
+	if r.finalized {
+		return
+	}
+	r.streamFailure = r.streamFailure || stream
+	if r.failureResult != "" {
 		return
 	}
 	if len(r.attempts) > 0 {
@@ -975,6 +1013,7 @@ type OpsAttempt struct {
 type OpsResponse struct {
 	owner                         *OpsRecorder
 	bodyBound, completed, readErr bool
+	httpBody, eofSeen             bool
 	attempt                       *OpsAttempt
 	generation                    uint64
 	status                        int
@@ -1404,6 +1443,47 @@ func sampleMilliseconds(duration time.Duration) *int {
 	}
 	return samplePtr(int(value))
 }
+
+func (r *OpsRecorder) projectionMeta(result, reason string) *OpsProjectionMeta {
+	m := &OpsProjectionMeta{
+		InitialAccountID:  r.initialAccountID,
+		Node:              opsClusterNode,
+		Protocol:          r.transport,
+		AccountSwitches:   r.accountSwitches,
+		CooldownTriggered: r.cooldownTriggered.Load(),
+		Terminal:          "unknown",
+		BodyMissing:       !r.bodyMarked,
+		SendMissing:       r.firstSend.IsZero(),
+		HeadersMissing:    true,
+		FinishMissing:     r.finishAt.IsZero(),
+	}
+	resp := r.activeResp
+	if n := len(r.attempts); n > 0 {
+		last := r.attempts[n-1]
+		m.HeadersMissing = last.response().headersAt.IsZero()
+		// Never carry a previous retry's terminator into the final attempt.
+		if last.responseLocked {
+			resp = last.locked
+		} else if resp != nil && resp.attempt != nil && resp != last.candidate {
+			resp = nil
+		}
+	}
+	if resp != nil && resp.httpBody {
+		m.StreamEOFSeen = samplePtr(resp.eofSeen)
+	}
+	switch {
+	case reason == "upstream_read_timeout":
+		m.Terminal = reason
+	case reason == "client_abort_during_response" || r.abortStage == "response":
+		m.Terminal = "client_abort_during_response"
+	case r.streamFailure || (resp != nil && resp.readErr):
+		m.Terminal = "stream_error"
+	case resp != nil && resp.completed && result == "success" && r.abortStage == "":
+		m.Terminal = "completed"
+	}
+	return m
+}
+
 func (r *OpsRecorder) makeSample(in FinalizeInput, result, reason string, phases map[string]time.Duration, ttft time.Duration, hasTTFT bool, firstContentToken time.Duration) OpsSample {
 	endpoint := r.endpoint()
 	class := r.endpointClass()
@@ -1418,6 +1498,7 @@ func (r *OpsRecorder) makeSample(in FinalizeInput, result, reason string, phases
 		total += duration
 	}
 	sample := OpsSample{
+		Projection: r.projectionMeta(result, reason),
 		ObservedAt: r.entry, RequestID: r.sampleRequestID(),
 		ClientRequestID: optionalSampleText(strings.TrimSpace(r.meta.ClientRequestID)),
 		UserID:          optionalSampleID(r.meta.UserID), UserEmail: optionalSampleText(r.meta.UserEmail),
