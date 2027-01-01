@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
@@ -246,6 +247,77 @@ func TestDetectOpenAIUpstreamSafetyRefusal_OrdinaryModels(t *testing.T) {
 			payload:      `{"error":{"type":"invalid_prompt","message":"Your prompt was flagged."}}`,
 			wantHit:      true,
 			wantCategory: "openai_safety:invalid_prompt",
+		},
+		{
+			name:         "invalid_prompt_safety_limited_access_400",
+			status:       http.StatusBadRequest,
+			payload:      `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Invalid prompt: we've limited access to this content for safety reasons."}}`,
+			wantHit:      true,
+			wantCategory: "openai_safety:invalid_prompt",
+		},
+		{
+			name:         "invalid_prompt_codex_sse_response_failed_usage_policy",
+			status:       http.StatusOK,
+			payload:      `{"type":"response.failed","response":{"id":"resp_astra_1","model":"gpt-6-astra","status":"failed","error":{"code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting","param":null,"type":"invalid_request_error"}}}`,
+			wantHit:      true,
+			wantCategory: "openai_safety:invalid_prompt",
+		},
+		{
+			name:         "invalid_prompt_message_without_code_400",
+			status:       http.StatusBadRequest,
+			payload:      `{"error":{"type":"invalid_request_error","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}`,
+			wantHit:      true,
+			wantCategory: "openai_safety:invalid_prompt",
+		},
+		{
+			name:         "invalid_prompt_relay_wrapped_generic_code_400",
+			status:       http.StatusBadRequest,
+			payload:      `{"error":{"type":"new_api_error","code":"bad_request","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt."}}`,
+			wantHit:      true,
+			wantCategory: "openai_safety:invalid_prompt",
+		},
+		{
+			name:         "invalid_prompt_bare_sse_error_frame_with_policy_wording",
+			status:       http.StatusOK,
+			payload:      `{"type":"error","code":"invalid_prompt","message":"Your prompt violates our usage policy."}`,
+			wantHit:      true,
+			wantCategory: "openai_safety:invalid_prompt",
+		},
+		{
+			name:    "invalid_prompt_bare_sse_error_frame_without_policy_wording_must_not_match",
+			status:  http.StatusOK,
+			payload: `{"type":"error","code":"invalid_prompt","message":"blocked"}`,
+			wantHit: false,
+		},
+		{
+			name:    "invalid_prompt_transient_unavailable_must_not_match",
+			status:  http.StatusBadRequest,
+			payload: `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Upstream service temporarily unavailable"}}`,
+			wantHit: false,
+		},
+		{
+			name:    "invalid_prompt_json_object_validation_must_not_match",
+			status:  http.StatusOK,
+			payload: `{"type":"response.failed","response":{"id":"resp_stream_400","object":"response","model":"gpt-5.4","status":"failed","output":[],"error":{"code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`,
+			wantHit: false,
+		},
+		{
+			name:    "invalid_prompt_encrypted_reasoning_bare_blocked_must_not_match",
+			status:  http.StatusBadRequest,
+			payload: `{"error":{"code":"invalid_prompt","message":"Request blocked."}}`,
+			wantHit: false,
+		},
+		{
+			name:    "invalid_prompt_with_param_must_not_match",
+			status:  http.StatusBadRequest,
+			payload: `{"error":{"type":"invalid_request_error","code":"invalid_prompt","param":"input","message":"Your prompt was flagged as potentially violating our usage policy."}}`,
+			wantHit: false,
+		},
+		{
+			name:    "invalid_prompt_template_not_found_must_not_match",
+			status:  http.StatusBadRequest,
+			payload: `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Prompt 'pmpt_123' does not exist."}}`,
+			wantHit: false,
 		},
 		{
 			name:         "response_incomplete_content_filter",
@@ -877,7 +949,24 @@ func TestUpstreamRefusals_UnifiedAutoBanPolicyAcrossOpenAIAndClaude(t *testing.T
 	)
 	t.Cleanup(svc.Stop)
 
-	// Hit 1: OpenAI ordinary upstream safety refusal (invalid_prompt)
+	// Log-only OpenAI invalid_prompt heuristic warning: must retain evidence
+	// without counting toward auto-ban (#9862).
+	svc.RecordOpenAISafetyEvent(context.Background(), OpenAISafetyRecordInput{
+		RequestID:       "req-invalid-prompt-log-only",
+		UserID:          501,
+		UserEmail:       "user501@example.com",
+		Endpoint:        "/v1/responses",
+		Provider:        PlatformOpenAI,
+		Model:           "gpt-6-astra",
+		Prompt:          "benign multi-turn verification brief",
+		Category:        "openai_safety:invalid_prompt",
+		UpstreamStatus:  http.StatusOK,
+		UpstreamCode:    "invalid_prompt",
+		UpstreamMessage: "Invalid prompt: your prompt was flagged as potentially violating our usage policy.",
+	})
+	require.Equal(t, StatusActive, userRepo.user.Status)
+
+	// Hit 1: OpenAI explicit content_policy_violation rejection
 	svc.RecordOpenAISafetyEvent(context.Background(), OpenAISafetyRecordInput{
 		RequestID:       "req-hit-1",
 		UserID:          501,
@@ -886,10 +975,10 @@ func TestUpstreamRefusals_UnifiedAutoBanPolicyAcrossOpenAIAndClaude(t *testing.T
 		Provider:        PlatformOpenAI,
 		Model:           "gpt-5.4",
 		Prompt:          "first risky prompt",
-		Category:        "openai_safety:invalid_prompt",
+		Category:        "openai_safety:content_policy",
 		UpstreamStatus:  http.StatusBadRequest,
-		UpstreamCode:    "invalid_prompt",
-		UpstreamMessage: "Invalid prompt: violating our usage policy.",
+		UpstreamCode:    "content_policy_violation",
+		UpstreamMessage: "Your request violates our usage policy.",
 	})
 	require.Equal(t, StatusActive, userRepo.user.Status)
 
@@ -972,18 +1061,210 @@ func TestUpstreamRefusals_UnifiedAutoBanPolicyAcrossOpenAIAndClaude(t *testing.T
 	})
 
 	logs := repo.snapshotLogs()
-	require.Len(t, logs, 6)
-	require.Equal(t, 1, logs[0].ViolationCount)
+	require.Len(t, logs, 7)
+	require.Equal(t, ContentModerationActionOpenAISafety, logs[0].Action)
+	require.Equal(t, "openai_safety:invalid_prompt", logs[0].HighestCategory)
+	require.Equal(t, ContentModerationModeRiskControlLogOnly, logs[0].Mode)
+	require.Zero(t, logs[0].ViolationCount)
 	require.False(t, logs[0].AutoBanned)
-	require.Equal(t, 2, logs[1].ViolationCount)
+	require.Equal(t, 1, logs[1].ViolationCount)
 	require.False(t, logs[1].AutoBanned)
-	for _, idx := range []int{2, 3, 4} {
+	require.Equal(t, 2, logs[2].ViolationCount)
+	require.False(t, logs[2].AutoBanned)
+	for _, idx := range []int{3, 4, 5} {
 		require.Equal(t, ContentModerationActionImageSafety, logs[idx].Action)
 		require.Equal(t, ContentModerationModeRiskControlLogOnly, logs[idx].Mode)
 		require.Zero(t, logs[idx].ViolationCount)
 		require.False(t, logs[idx].AutoBanned)
 	}
-	require.Equal(t, 3, logs[5].ViolationCount)
-	require.True(t, logs[5].AutoBanned)
+	require.Equal(t, 3, logs[6].ViolationCount)
+	require.True(t, logs[6].AutoBanned)
 	require.Equal(t, StatusDisabled, userRepo.user.Status)
+}
+
+func TestRecordOpenAISafetyEvent_InvalidPromptNeverBansAtThresholdOneAndExcludesHistoricalRows(t *testing.T) {
+	repo := &contentModerationTestRepo{}
+	userRepo := &contentModerationTestUserRepo{user: &User{ID: 9862, Role: RoleUser, Status: StatusActive}}
+	svc := NewContentModerationService(
+		&contentModerationTestSettingRepo{values: map[string]string{
+			SettingKeyRiskControlEnabled:      "true",
+			SettingKeyContentModerationConfig: `{"enabled":false,"mode":"off","all_groups":true,"email_on_hit":true,"auto_ban_enabled":true,"ban_threshold":1,"violation_window_hours":7200}`,
+		}},
+		repo, nil, nil, userRepo, nil, nil, nil,
+	)
+	t.Cleanup(svc.Stop)
+
+	// Even with ban_threshold=1 (#9862 exact setup), invalid_prompt stays log-only.
+	svc.RecordOpenAISafetyEvent(context.Background(), OpenAISafetyRecordInput{
+		RequestID:       "req-9862-1",
+		UserID:          9862,
+		UserEmail:       "user9862@example.com",
+		Endpoint:        "/v1/responses",
+		Provider:        PlatformOpenAI,
+		Model:           "gpt-6-astra",
+		Prompt:          "Message Type: FINAL_ANSWER / verify_frames",
+		Category:        "openai_safety:invalid_prompt",
+		UpstreamStatus:  http.StatusOK,
+		UpstreamType:    "invalid_request_error",
+		UpstreamCode:    "invalid_prompt",
+		UpstreamMessage: "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting",
+	})
+	require.Equal(t, StatusActive, userRepo.user.Status)
+	logs := repo.snapshotLogs()
+	require.Len(t, logs, 1)
+	require.Equal(t, ContentModerationModeRiskControlLogOnly, logs[0].Mode)
+	require.Zero(t, logs[0].ViolationCount)
+	require.False(t, logs[0].AutoBanned)
+	require.False(t, logs[0].EmailSent)
+
+	// Simulate a legacy v0.2.33 row written before this fix with Mode="post_upstream":
+	// CountFlaggedByUserSince must exclude highest_category="openai_safety:invalid_prompt".
+	uid := int64(9863)
+	userRepo2 := &contentModerationTestUserRepo{user: &User{ID: uid, Role: RoleUser, Status: StatusActive}}
+	repo2 := &contentModerationTestRepo{}
+	require.NoError(t, repo2.CreateLog(context.Background(), &ContentModerationLog{
+		RequestID:       "legacy-v0.2.33-invalid-prompt",
+		UserID:          &uid,
+		Endpoint:        "/v1/responses",
+		Provider:        PlatformOpenAI,
+		Model:           "gpt-6-astra",
+		Mode:            "post_upstream",
+		Action:          ContentModerationActionOpenAISafety,
+		Flagged:         true,
+		HighestCategory: "openai_safety:invalid_prompt",
+		CreatedAt:       time.Now().Add(-5 * time.Minute),
+	}))
+	svc2 := NewContentModerationService(
+		&contentModerationTestSettingRepo{values: map[string]string{
+			SettingKeyRiskControlEnabled:      "true",
+			SettingKeyContentModerationConfig: `{"enabled":false,"mode":"off","all_groups":true,"auto_ban_enabled":true,"ban_threshold":2,"violation_window_hours":7200}`,
+		}},
+		repo2, nil, nil, userRepo2, nil, nil, nil,
+	)
+	t.Cleanup(svc2.Stop)
+
+	svc2.RecordOpenAISafetyEvent(context.Background(), OpenAISafetyRecordInput{
+		RequestID:       "req-9863-next",
+		UserID:          uid,
+		UserEmail:       "user9863@example.com",
+		Endpoint:        "/v1/responses",
+		Provider:        PlatformOpenAI,
+		Model:           "gpt-5.4",
+		Prompt:          "real policy hit",
+		Category:        "openai_safety:content_policy",
+		UpstreamStatus:  http.StatusBadRequest,
+		UpstreamCode:    "content_policy_violation",
+		UpstreamMessage: "Your request violates our usage policy.",
+	})
+	require.Equal(t, StatusActive, userRepo2.user.Status, "historical post_upstream invalid_prompt row must not count toward ban_threshold=2")
+	logs2 := repo2.snapshotLogs()
+	require.Len(t, logs2, 2)
+	require.Equal(t, 1, logs2[1].ViolationCount)
+	require.False(t, logs2[1].AutoBanned)
+}
+
+func TestPolicyErrorAndSafetyExclusions_AvoidFalsePositives(t *testing.T) {
+	t.Run("non_content_policy_errors_do_not_trigger_openai_or_claude_safety", func(t *testing.T) {
+		nonSafetyPayloads := []struct {
+			name    string
+			status  int
+			payload string
+		}{
+			{
+				name:    "ip_access_policy_403",
+				status:  http.StatusForbidden,
+				payload: `{"error":{"type":"policy_error","message":"IP address is blocked by organization access policy."}}`,
+			},
+			{
+				name:    "data_retention_policy_400",
+				status:  http.StatusBadRequest,
+				payload: `{"error":{"type":"policy_error","message":"Request rejected by data retention policy."}}`,
+			},
+			{
+				name:    "policy_error_with_param",
+				status:  http.StatusBadRequest,
+				payload: `{"error":{"type":"policy_error","param":"model","message":"Model access restricted by usage policy."}}`,
+			},
+			{
+				name:    "org_disabled_policy_error",
+				status:  http.StatusForbidden,
+				payload: `{"error":{"type":"policy_error","message":"Your organization has been disabled."}}`,
+			},
+		}
+		for _, tc := range nonSafetyPayloads {
+			t.Run(tc.name, func(t *testing.T) {
+				hitOpenAI, _, _, _, _ := DetectOpenAIUpstreamSafetyRefusal(tc.status, []byte(tc.payload))
+				require.False(t, hitOpenAI, "OpenAI detector must not classify %s as content safety", tc.name)
+				hitClaude, _, _ := DetectClaudeSafeguardError(tc.status, []byte(tc.payload))
+				require.False(t, hitClaude, "Claude detector must not classify %s as safeguard", tc.name)
+			})
+		}
+	})
+
+	t.Run("content_safety_policy_error_still_matches", func(t *testing.T) {
+		payload := []byte(`{"error":{"type":"policy_error","message":"Request blocked by content policy for harmful content."}}`)
+		hitOpenAI, _, _, catOpenAI, _ := DetectOpenAIUpstreamSafetyRefusal(http.StatusBadRequest, payload)
+		require.True(t, hitOpenAI)
+		require.Equal(t, "openai_safety:content_policy", catOpenAI)
+
+		hitClaude, _, _ := DetectClaudeSafeguardError(http.StatusBadRequest, payload)
+		require.True(t, hitClaude)
+	})
+}
+
+func TestImageSafetyExemptions_CaseInsensitiveMarkersGrokImagineAndNativeAnthropic(t *testing.T) {
+	t.Run("payloadHasOpenAI200SafetyMarker_skips_null_refusal_and_matches_lowercase_image_safety", func(t *testing.T) {
+		normalChunk := []byte(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"hello","refusal":null},"finish_reason":null}]}`)
+		require.False(t, payloadHasOpenAI200SafetyMarker(normalChunk))
+
+		emptyRefusalChunk := []byte(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"hello","refusal":""},"finish_reason":null}]}`)
+		require.False(t, payloadHasOpenAI200SafetyMarker(emptyRefusalChunk))
+
+		realRefusalChunk := []byte(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"refusal":"Sorry"},"finish_reason":null}]}`)
+		require.True(t, payloadHasOpenAI200SafetyMarker(realRefusalChunk))
+
+		lowercaseImgSafety := []byte(`{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"image_safety"}]}`)
+		require.True(t, payloadHasOpenAI200SafetyMarker(lowercaseImgSafety))
+		hit, errType, code, cat, _ := DetectOpenAIUpstreamSafetyRefusal(http.StatusOK, lowercaseImgSafety)
+		require.True(t, hit)
+		require.Equal(t, ContentModerationActionImageSafety, errType)
+		require.Equal(t, "image_safety", code)
+		require.Equal(t, ContentModerationActionImageSafety, cat)
+
+		lowercaseImgRecitation := []byte(`{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"image_recitation"}]}`)
+		require.True(t, payloadHasOpenAI200SafetyMarker(lowercaseImgRecitation))
+		hit, _, _, cat, _ = DetectOpenAIUpstreamSafetyRefusal(http.StatusOK, lowercaseImgRecitation)
+		require.True(t, hit)
+		require.Equal(t, ContentModerationActionImageSafety, cat)
+	})
+
+	t.Run("grok_imagine_aliases_recognized_as_image_models_without_matching_video", func(t *testing.T) {
+		require.True(t, IsImageGenerationSafetyModel("grok-imagine"))
+		require.True(t, IsImageGenerationSafetyModel("grok-imagine-1"))
+		require.True(t, IsImageGenerationSafetyModel("grok-imagine-edit"))
+		require.True(t, IsImageGenerationSafetyModel("grok-imagine-image-2.0"))
+		require.False(t, IsImageGenerationSafetyModel("grok-imagine-video"))
+		require.False(t, IsImageGenerationSafetyModel("grok-imagine-video-1.5"))
+	})
+
+	t.Run("mark_native_anthropic_refusal_routes_image_models_to_image_safety", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		payload := []byte(`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"general_harms","explanation":"Image prompt declined."}}}`)
+		require.True(t, MarkNativeAnthropicRefusalOrSafety(c, PlatformAnthropic, payload, &ClaudeUsage{InputTokens: 10}, "custom-alias", "gemini-2.5-flash-image"))
+		require.Nil(t, GetOpsCyberPolicy(c), "image model refusal must not set cyber/safeguard ban mark")
+		mark := GetOpsOpenAISafety(c)
+		require.NotNil(t, mark)
+		require.Equal(t, ContentModerationActionImageSafety, mark.Category)
+		require.Equal(t, ContentModerationActionImageSafety, mark.ErrorType)
+	})
+
+	t.Run("openai_403_content_safety_does_not_failover_or_punish_account", func(t *testing.T) {
+		svc := &OpenAIGatewayService{}
+		account := &Account{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+		safety403 := []byte(`{"error":{"type":"invalid_request_error","code":"content_policy_violation","message":"Your request was rejected by our safety system."}}`)
+		require.False(t, svc.shouldFailoverOpenAIUpstreamResponse(account, http.StatusForbidden, "Your request was rejected by our safety system.", safety403))
+
+		auth403 := []byte(`{"error":{"type":"permission_error","code":"insufficient_permissions","message":"API key does not have access."}}`)
+		require.True(t, svc.shouldFailoverOpenAIUpstreamResponse(account, http.StatusForbidden, "API key does not have access.", auth403))
+	})
 }

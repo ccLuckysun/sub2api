@@ -160,8 +160,9 @@ func TestOpenAIGatewayHandler_RecordCyberPolicyAndOpenAISafetyCapturePrompt(t *t
 		log := modRepo.snapshot()[1]
 		require.Equal(t, service.ContentModerationActionOpenAISafety, log.Action)
 		require.Equal(t, "openai_safety:invalid_prompt", log.HighestCategory)
-		require.Equal(t, "post_upstream", log.Mode)
-		require.Equal(t, 1, log.ViolationCount)
+		require.Equal(t, service.ContentModerationModeRiskControlLogOnly, log.Mode)
+		require.Zero(t, log.ViolationCount)
+		require.False(t, log.AutoBanned)
 		require.Equal(t, "sensitive reasoning prompt", log.InputExcerpt)
 		require.Contains(t, log.Error, "code=invalid_prompt")
 	})
@@ -449,7 +450,7 @@ func TestOpenAIGatewayHandler_ImageGeneration400SafetyExcludedFromBanCount(t *te
 		require.True(t, service.MarkOpenAIUpstreamSafetyEvent(
 			c,
 			http.StatusBadRequest,
-			[]byte(`{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}`),
+			[]byte(`{"error":{"type":"invalid_request_error","code":"content_policy_violation","message":"Your request violates our usage policy."}}`),
 			"req_txt_400",
 		))
 		h.recordOpenAISafetyIfMarked(c, apiKey, account, "gpt-5.4", body)
@@ -460,7 +461,71 @@ func TestOpenAIGatewayHandler_ImageGeneration400SafetyExcludedFromBanCount(t *te
 
 		log := modRepo.snapshot()[2]
 		require.Equal(t, service.ContentModerationActionOpenAISafety, log.Action)
+		require.Equal(t, "openai_safety:content_policy", log.HighestCategory)
 		require.Equal(t, "post_upstream", log.Mode)
 		require.Equal(t, 1, log.ViolationCount)
+	})
+
+	t.Run("aliased_upstream_image_model_200_refusal_stays_log_only_image_safety", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(service.OpsUpstreamModelKey, "gpt-image-2")
+		body := []byte(`{"model":"custom-draw-alias","messages":[{"role":"user","content":"draw restricted"}]}`)
+
+		require.True(t, service.MarkOpenAIUpstreamSafetyEvent(
+			c,
+			http.StatusOK,
+			[]byte(`{"id":"chatcmpl-ref","choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":"I cannot generate that image."},"finish_reason":"refusal"}]}`),
+			"req_alias_img_200_refusal",
+		))
+		h.recordOpenAISafetyIfMarked(c, apiKey, account, "custom-draw-alias", body)
+
+		require.Eventually(t, func() bool {
+			return len(modRepo.snapshot()) == 4
+		}, 2*time.Second, 10*time.Millisecond)
+
+		log := modRepo.snapshot()[3]
+		require.Equal(t, service.ContentModerationActionImageSafety, log.Action)
+		require.Equal(t, service.ContentModerationModeRiskControlLogOnly, log.Mode)
+		require.Zero(t, log.ViolationCount)
+		require.False(t, log.AutoBanned)
+	})
+
+	t.Run("delegated_failover_error_clears_openai_safety_mark_without_recording", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		service.MarkOpsOpenAISafety(c, service.OpenAISafetyMark{
+			UpstreamStatus: http.StatusBadRequest,
+			Code:           "content_policy_violation",
+			Category:       "openai_safety:content_policy",
+			Message:        "Rejected by intermediate relay",
+		})
+		gw := &GatewayHandler{openAIHandler: h}
+		gw.recordDelegatedCyberPolicyIfMarked(
+			c,
+			apiKey,
+			account,
+			nil,
+			"gpt-5.4",
+			true,
+			&service.UpstreamFailoverError{StatusCode: http.StatusForbidden},
+			[]byte(`{"model":"gpt-5.4","input":"hello"}`),
+			service.ChannelUsageFields{},
+		)
+		require.Nil(t, service.GetOpsOpenAISafety(c))
+		require.Len(t, modRepo.snapshot(), 4)
+	})
+
+	t.Run("non_safety_invalid_prompt_is_not_marked_or_recorded", func(t *testing.T) {
+		for _, payload := range []string{
+			`{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"Upstream service temporarily unavailable"}}`,
+			`{"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_prompt","message":"Response input messages must contain the word 'json' in some form to use 'text.format' of type 'json_object'."}}}`,
+		} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			require.False(t, service.MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), "req_non_safety"))
+			h.recordOpenAISafetyIfMarked(c, apiKey, account, "gpt-6-astra", []byte(`{"model":"gpt-6-astra","input":"hello"}`))
+		}
+		require.Len(t, modRepo.snapshot(), 4)
 	})
 }
